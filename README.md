@@ -1,0 +1,82 @@
+# fastgcl
+
+fastgcl builds a custom golangci-lint binary with a faster engine. It reads the
+same `.custom-gcl.yml` as `golangci-lint custom`, and the binary has the same
+linters, configuration, flags and output.
+
+```sh
+git clone https://github.com/kenn-io/fastgcl
+cd fastgcl
+go run . -config ../my-repo/.custom-gcl.yml -destination ../my-repo -name custom-gcl
+```
+
+It supports golangci-lint v2.15.0 only and refuses any other `version:` in
+`.custom-gcl.yml`.
+
+## What is different
+
+golangci-lint compiles every package for its export data, and it lints a package
+again when any source file below it in the import graph changes. fastgcl
+replaces that part (`_overlay/pkg/goanalysis/engine*.go`):
+
+- **Nothing is compiled.** Types come from source. Imported packages need only
+  their declarations, and those are cached.
+- **A change stops where its effect stops.** The cache key of a package covers
+  its own files and what it can observe of its imports: their API and their
+  analysis facts, without positions. Editing a function body lints one package.
+- **Formatters remember clean files**, so an edit in a large package formats one
+  file.
+- **A dependency update** lints only the packages it affects, unless
+  `gomodguard` or `gomoddirectives` is enabled.
+
+It also fixes two slow spots in linters: `unused` sorted the whole package scope
+once per object, and `revive` compiled the standard library to type check.
+
+## Several operating systems
+
+```sh
+custom-gcl platforms --goos linux,windows,darwin -- ./...
+```
+
+The first system is linted completely. On the others, packages with different
+files are linted and all other packages, tests included, are type checked. The
+exit code is the highest of all systems. Arguments after `--` go to `run`.
+
+Type checking finds code that does not build on a system. It does not run the
+compiler's back end, so it misses the rare error that only code generation or
+the assembler reports.
+
+## Known differences
+
+- Messages that name a position in *another* package can show an old line number
+  until that package's API or facts change.
+- When a package does not type check, golangci-lint cancels the other packages.
+  fastgcl lints them and reports both.
+- A plugin that reads the requirements in `go.mod` must be added to
+  `readsRequirements` in `engine.go`. None of the current plugins does.
+- NilAway gains less. Its facts include unexported functions and positions, so
+  an edit in a low-level package still lints everything above it.
+- gosec's taint rules (G702, G703) report different findings from run to run,
+  with golangci-lint as well. Ignore them when you compare the two.
+- Memory use is higher: the garbage collector runs rarely until the heap nears
+  half of the available memory. `GOGC` and `GOMEMLIMIT` override this.
+
+## Changing it
+
+`_overlay` holds new and replaced golangci-lint files, and `patches.go` holds
+small edits to existing files. Each edit must match exactly once, so an upstream
+change fails the build. To work on the engine with an editor, write out the
+patched tree:
+
+```sh
+go run . -config path/to/.custom-gcl.yml -source /tmp/gcl
+```
+
+`go test .` builds the binary and checks, for many kinds of edits, that a run
+with a cache reports exactly what a run without one reports. Set
+`FASTGCL_BINARY` to test an existing binary.
+
+To move to a new golangci-lint release, change `golangciVersion`, run the tests,
+and compare all findings on a large repository against a stock build.
+
+golangci-lint is licensed under the GPL-3.0, and so is this repository.

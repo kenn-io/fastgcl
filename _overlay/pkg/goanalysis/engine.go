@@ -1,0 +1,526 @@
+package goanalysis
+
+import (
+	"encoding/gob"
+	"fmt"
+	"go/token"
+	"go/types"
+	"maps"
+	"math/bits"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/packages"
+
+	"github.com/golangci/golangci-lint/v2/internal/cache"
+	"github.com/golangci/golangci-lint/v2/internal/errorutil"
+	"github.com/golangci/golangci-lint/v2/pkg/goanalysis/pkgerrors"
+	"github.com/golangci/golangci-lint/v2/pkg/logutils"
+	"github.com/golangci/golangci-lint/v2/pkg/result"
+	"github.com/golangci/golangci-lint/v2/pkg/timeutils"
+)
+
+var debugf = logutils.Debug(logutils.DebugKeyGoAnalysis)
+
+// Diagnostic is a finding of one analyzer, with its resolved position.
+type Diagnostic struct {
+	analysis.Diagnostic
+	Analyzer *analysis.Analyzer
+	Position token.Position
+	Pkg      *packages.Package
+	File     *token.File
+}
+
+// engine analyzes packages bottom-up over the import graph.
+//
+// Every package has a key: its own files plus the outputs of every package it
+// transitively imports. The output of a package is only what an importer can
+// observe, which is its API (types reachable from exported objects, without
+// positions) and its analysis facts. An edit that leaves the output unchanged,
+// such as one to a function body, therefore stops at the edited package.
+//
+// Nothing is compiled. Types of a package that needs no analysis come from the
+// cache, or from its declarations when the cache has none, and only when an
+// importer needs them.
+type engine struct {
+	log      logutils.Log
+	cache    *cache.Cache
+	loadMode LoadMode
+	sw       *timeutils.Stopwatch
+
+	analyzers     []*analysis.Analyzer // run on the initial packages
+	factAnalyzers []*analysis.Analyzer // also run on every dependency
+
+	nodes   []*node  // sorted by package ID
+	byTypes sync.Map // *types.Package -> *node
+
+	cpu     chan struct{} // bounds running analyzers, parsers and type checkers
+	pkgSlot chan struct{} // bounds packages held in memory
+
+	passMu    sync.Mutex
+	passToPkg map[*analysis.Pass]*packages.Package
+}
+
+// node is one package of the import graph.
+type node struct {
+	e         *engine
+	pkg       *packages.Package
+	index     int
+	direct    []*node
+	closure   bitset // transitive imports
+	initial   bool   // linted
+	checkOnly bool   // type checked with function bodies, not linted
+	needFacts bool   // a linted package may import it
+
+	// The go command lists a package again for each test binary in which the
+	// package or something below it includes test files.
+	plain    *node // the package without test files, for such a variant
+	sameSrc  bool  // the variant has the files of plain
+	imported bool  // some package imports this one
+
+	digested chan struct{} // closed once the fields up to summary are final
+	key      cache.Digest
+	output   cache.Digest
+	summary  summary
+
+	loadTypes sync.Once // loads pkg.Types when the node was not analyzed
+	typesErr  error
+	analyzed  bool        // pkg.Types comes from a full type check of the source
+	loaded    atomic.Bool // pkg.Types is complete
+
+	facts map[*analysis.Analyzer]*factSet
+
+	fromCache bool // issues come from the cache
+	issues    []*result.Issue
+	actions   map[*analysis.Analyzer]*action
+	err       error
+}
+
+type bitset []uint64
+
+func (b bitset) add(i int)      { b[i/64] |= 1 << (i % 64) }
+func (b bitset) has(i int) bool { return b[i/64]&(1<<(i%64)) != 0 }
+func (b bitset) union(o bitset) {
+	for i := range o {
+		b[i] |= o[i]
+	}
+}
+
+func (b bitset) each(f func(int)) {
+	for i, w := range b {
+		for ; w != 0; w &= w - 1 {
+			f(i*64 + bits.TrailingZeros64(w))
+		}
+	}
+}
+
+// summary is the cached outcome of a package for its importers.
+type summary struct {
+	Output cache.Digest
+	Facts  map[string][]byte // by analyzer name
+
+	// Base is the output without the declarations that test files add. It
+	// equals the Base of the plain package if test files change nothing that
+	// importers of the plain package can observe.
+	Base  cache.Digest
+	Names []string // package-level names, when Base covers all of them
+}
+
+func newEngine(log logutils.Log, pkgCache *cache.Cache, loadMode LoadMode, sw *timeutils.Stopwatch,
+	analyzers []*analysis.Analyzer,
+) *engine {
+	procs := runtime.GOMAXPROCS(-1)
+	e := &engine{
+		log:       log,
+		cache:     pkgCache,
+		loadMode:  loadMode,
+		sw:        sw,
+		analyzers: analyzers,
+		cpu:       make(chan struct{}, procs),
+		pkgSlot:   make(chan struct{}, procs),
+		passToPkg: map[*analysis.Pass]*packages.Package{},
+	}
+
+	seen := map[*analysis.Analyzer]bool{}
+	var visit func(a *analysis.Analyzer)
+	visit = func(a *analysis.Analyzer) {
+		if seen[a] {
+			return
+		}
+		seen[a] = true
+		for _, req := range a.Requires {
+			visit(req)
+		}
+		if len(a.FactTypes) > 0 {
+			e.factAnalyzers = append(e.factAnalyzers, a)
+		}
+	}
+	for _, a := range analyzers {
+		visit(a)
+	}
+	slices.SortStableFunc(e.factAnalyzers, func(a, b *analysis.Analyzer) int { return strings.Compare(a.Name, b.Name) })
+
+	for _, a := range e.factAnalyzers {
+		for _, f := range a.FactTypes {
+			gob.Register(f)
+		}
+	}
+	return e
+}
+
+// checkOnly holds packages to type check without linting them.
+var checkOnly []*packages.Package
+
+// SetTypeCheckOnly makes the next analysis also type check pkgs, tests and
+// function bodies included, and report their errors.
+func SetTypeCheckOnly(pkgs []*packages.Package) { checkOnly = pkgs }
+
+func (e *engine) run(pkgs []*packages.Package) {
+	e.buildGraph(pkgs, checkOnly)
+	checkOnly = nil
+
+	var wg sync.WaitGroup
+	for _, n := range e.nodes {
+		wg.Go(n.process)
+	}
+	wg.Wait()
+}
+
+func (e *engine) buildGraph(pkgs, check []*packages.Package) {
+	byPkg := map[*packages.Package]*node{}
+	var order []*node // dependencies first
+	var visit func(pkg *packages.Package) *node
+	visit = func(pkg *packages.Package) *node {
+		if n := byPkg[pkg]; n != nil {
+			return n
+		}
+		n := &node{e: e, pkg: pkg, digested: make(chan struct{})}
+		byPkg[pkg] = n
+		if e.loadMode >= LoadModeTypesInfo {
+			for _, path := range slices.Sorted(maps.Keys(pkg.Imports)) {
+				if imp := pkg.Imports[path]; imp.PkgPath != unsafePkgName {
+					n.direct = append(n.direct, visit(imp))
+				}
+			}
+		}
+		order = append(order, n)
+		return n
+	}
+	for _, pkg := range pkgs {
+		visit(pkg).initial = true
+	}
+	for _, n := range order {
+		n.needFacts = true
+	}
+	for _, pkg := range check {
+		if n := visit(pkg); !n.initial {
+			n.checkOnly = true
+		}
+	}
+
+	plain := map[string]*node{}
+	for _, n := range order {
+		for _, d := range n.direct {
+			d.imported = true
+		}
+		if n.pkg.ID == n.pkg.PkgPath {
+			plain[n.pkg.PkgPath] = n
+		}
+	}
+	for _, n := range order {
+		if p := plain[n.pkg.PkgPath]; p != nil && p != n {
+			n.plain = p
+			n.sameSrc = slices.Equal(n.pkg.CompiledGoFiles, p.pkg.CompiledGoFiles)
+		}
+	}
+
+	std := map[string]*node{}
+	for _, n := range order {
+		if n.pkg.Module == nil && n.pkg.ID == n.pkg.PkgPath {
+			std[n.pkg.PkgPath] = n
+		}
+	}
+	stdPackages.Store(&std)
+
+	e.nodes = slices.SortedFunc(slices.Values(order), func(a, b *node) int { return strings.Compare(a.pkg.ID, b.pkg.ID) })
+	for i, n := range e.nodes {
+		n.index = i
+	}
+	for _, n := range order {
+		n.closure = make(bitset, (len(e.nodes)+63)/64)
+		for _, d := range n.direct {
+			n.closure.add(d.index)
+			n.closure.union(d.closure)
+		}
+	}
+}
+
+// node returns the node that owns pkg, or nil.
+func (e *engine) node(pkg *types.Package) *node {
+	n, _ := e.byTypes.Load(pkg)
+	nd, _ := n.(*node)
+	return nd
+}
+
+func (n *node) process() {
+	for _, d := range n.direct {
+		<-d.digested
+	}
+	if n.plain != nil {
+		<-n.plain.digested
+	}
+	published := false
+	publish := func() {
+		if !published {
+			published = true
+			close(n.digested)
+		}
+	}
+	defer publish()
+	defer func() {
+		if p := recover(); p != nil {
+			n.err = errorutil.NewPanicError(fmt.Sprintf("package %q: %v", n.pkg.PkgPath, p), stack())
+		}
+	}()
+
+	if n.reusePlain() {
+		return
+	}
+	if err := n.computeKey(); err != nil {
+		n.err = err
+		return
+	}
+
+	// Findings and outputs are cached apart: another lint configuration run
+	// may have stored one without the other.
+	var sum summary
+	haveSummary, err := n.e.cache.GetGob(n.subkey(n.summaryKind()), &sum)
+	if err != nil {
+		n.e.log.Warnf("Failed to read summary of %s: %s", n.pkg.PkgPath, err)
+	}
+	if n.initial {
+		n.fromCache = n.loadIssues()
+	}
+	checked := !n.checkOnly
+	if n.checkOnly {
+		_, err := n.e.cache.GetBlob(n.subkey("checked"))
+		checked = err == nil
+	}
+	if haveSummary {
+		n.summary = sum
+		n.output = sum.Output
+		if checked && (!n.initial || n.fromCache) {
+			n.setCachedFacts(sum.Facts)
+			return
+		}
+	}
+
+	debugf("analyze %s key %x: summary cached %t, issues cached %t", n.pkg.ID, n.key[:6], haveSummary, n.fromCache)
+
+	n.e.pkgSlot <- struct{}{}
+	defer func() { <-n.e.pkgSlot }()
+
+	n.analyze(func() {
+		if n.err == nil && !haveSummary {
+			n.saveSummary()
+			debugf("output %s key %x: %x", n.pkg.ID, n.key[:6], n.output[:6])
+		}
+		if n.err == nil && n.checkOnly {
+			_ = n.e.cache.PutBlob(n.subkey("checked"), nil) // a miss only costs time
+		}
+		publish()
+	})
+}
+
+// summaryKind keeps the summaries of packages without importers apart, since
+// they have no output.
+func (n *node) summaryKind() string {
+	if n.imported {
+		return "summary"
+	}
+	return "leaf"
+}
+
+// reusePlain takes over the results of the plain package if this variant has
+// the same files and sees the same imports.
+func (n *node) reusePlain() bool {
+	p := n.plain
+	if p == nil || !n.sameSrc || n.initial || n.checkOnly || p.err != nil || !p.imported || n.needFacts != p.needFacts {
+		return false
+	}
+	seen := map[string]*node{}
+	n.closure.each(func(i int) {
+		d := n.e.nodes[i]
+		seen[d.pkg.PkgPath] = d
+	})
+	same := true
+	p.closure.each(func(i int) {
+		d := n.e.nodes[i]
+		v := seen[d.pkg.PkgPath]
+		same = same && v != nil && (v == d || v.err == nil && v.summary.Base == d.summary.Base && v.summary.Base != cache.Digest{})
+	})
+	if !same {
+		return false
+	}
+	n.key, n.output, n.summary = p.key, p.output, p.summary
+	n.setCachedFacts(p.summary.Facts)
+	return true
+}
+
+// computeKey hashes everything the results of the package depend on.
+func (n *node) computeKey() error {
+	h, err := cache.NewDigest("package")
+	if err != nil {
+		return err
+	}
+	pkg := n.pkg
+	fmt.Fprintf(h, "id %s\nplatform %s\n", pkg.ID, platform())
+	if m := pkg.Module; m != nil {
+		fmt.Fprintf(h, "module %s %s go%s\n", m.Path, m.Version, m.GoVersion)
+	}
+	for _, f := range slices.Concat(pkg.CompiledGoFiles, pkg.OtherFiles, pkg.IgnoredFiles) {
+		if id, ok := immutableFile(pkg.Module, f); ok {
+			fmt.Fprintf(h, "file %s\n", id)
+			continue
+		}
+		sum, err := n.e.cache.FileDigest(f)
+		if err != nil {
+			return fmt.Errorf("hash %s: %w", f, err)
+		}
+		name := filepath.Base(f)
+		if m := pkg.Module; m != nil && m.Dir != "" {
+			if rel, err := filepath.Rel(m.Dir, f); err == nil && filepath.IsLocal(rel) {
+				name = filepath.ToSlash(rel)
+			}
+		}
+		fmt.Fprintf(h, "file %s %x\n", name, sum)
+	}
+	for _, path := range slices.Sorted(maps.Keys(pkg.Imports)) {
+		fmt.Fprintf(h, "import %s %s\n", path, pkg.Imports[path].ID)
+	}
+	n.closure.each(func(i int) {
+		d := n.e.nodes[i]
+		fmt.Fprintf(h, "dep %s %x\n", d.pkg.ID, d.output)
+	})
+	n.key = h.Sum()
+	return nil
+}
+
+// immutableFile identifies a file of a downloaded module by module version.
+// The go command verifies those files and never changes them.
+func immutableFile(m *packages.Module, file string) (string, bool) {
+	if m == nil || m.Main || m.Replace != nil || m.Version == "" || m.Dir == "" ||
+		!strings.HasSuffix(filepath.ToSlash(m.Dir), "@"+m.Version) {
+		return "", false
+	}
+	rel, err := filepath.Rel(m.Dir, file)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return m.Path + "@" + m.Version + "/" + filepath.ToSlash(rel), true
+}
+
+// readsRequirements reports whether a checks the dependencies listed in go.mod.
+// Other analyzers see a dependency only through its packages.
+func readsRequirements(a *analysis.Analyzer) bool {
+	return strings.HasPrefix(a.Name, "gomodguard") || strings.HasPrefix(a.Name, "gomoddirectives")
+}
+
+// factAnalyzers returns the analyzers to run for the sake of importers.
+func (n *node) factAnalyzers() []*analysis.Analyzer {
+	if !n.needFacts {
+		return nil
+	}
+	return n.e.factAnalyzers
+}
+
+func (n *node) subkey(kind string) cache.Digest {
+	h, err := cache.NewDigest(kind)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Fprintf(h, "%x\n", n.key)
+	analyzers := n.factAnalyzers()
+	if kind == "issues" {
+		analyzers = n.e.analyzers
+		fmt.Fprintf(h, "go.mod %s\n", cache.GoModDigest(slices.ContainsFunc(analyzers, readsRequirements)))
+	}
+	for _, name := range slices.Sorted(func(yield func(string) bool) {
+		for _, a := range analyzers {
+			if !yield(a.Name) {
+				return
+			}
+		}
+	}) {
+		fmt.Fprintf(h, "analyzer %s\n", name)
+	}
+	return h.Sum()
+}
+
+// extractDiagnostics returns the findings of the analyzed packages in a stable
+// order, and one error for each package that could not be analyzed.
+func (e *engine) extractDiagnostics(pkgs []*packages.Package) (diags []*Diagnostic, errs []error) {
+	byPkg := map[*packages.Package]*node{}
+	for _, n := range e.nodes {
+		byPkg[n.pkg] = n
+		if n.err == nil {
+			continue
+		}
+		if pe, ok := n.err.(*errorutil.PanicError); ok {
+			panic(pe)
+		}
+		if n.initial || n.checkOnly {
+			errs = append(errs, n.err)
+		}
+	}
+
+	// A file can belong to several packages, such as foo and foo.test.
+	type key struct {
+		token.Position
+		*analysis.Analyzer
+		message string
+	}
+	seen := map[key]bool{}
+	for _, a := range e.analyzers {
+		for _, pkg := range pkgs {
+			act := byPkg[pkg].actions[a]
+			if act == nil {
+				continue
+			}
+			for _, d := range act.diagnostics {
+				pos := GetFilePositionFor(pkg.Fset, d.Pos)
+				k := key{pos, a, d.Message}
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				diags = append(diags, &Diagnostic{
+					Diagnostic: d,
+					Analyzer:   a,
+					Position:   pos,
+					Pkg:        pkg,
+					File:       pkg.Fset.File(d.Pos),
+				})
+			}
+		}
+	}
+	return diags, errs
+}
+
+func illTyped(pkg *packages.Package) error {
+	return fmt.Errorf("analysis skipped: %w", &pkgerrors.IllTypedError{Pkg: pkg})
+}
+
+func factType(fact analysis.Fact) reflect.Type {
+	t := reflect.TypeOf(fact)
+	if t.Kind() != reflect.Pointer {
+		panic(fmt.Sprintf("invalid Fact type: got %T, want pointer", fact))
+	}
+	return t
+}
