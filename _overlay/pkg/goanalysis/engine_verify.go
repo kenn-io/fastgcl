@@ -102,6 +102,23 @@ func (n *node) verifyIssues(found []EncodingIssue) {
 
 // verifyError returns an error that lists all differences.
 func (e *engine) verifyError() error {
+	if verifyCache {
+		packages, findings, total := 0, 0, 0
+		for _, n := range e.nodes {
+			if !n.inMainModule() {
+				continue
+			}
+			total++
+			if n.expected.any {
+				packages++
+			}
+			if n.expected.hasIssues {
+				findings++
+			}
+		}
+		// Without cached results a run proves nothing.
+		e.log.Warnf("%s: compared cached results of %d of %d packages, with findings for %d", EnvVerify, packages, total, findings)
+	}
 	if len(e.mismatches) == 0 {
 		return nil
 	}

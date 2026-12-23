@@ -567,7 +567,7 @@ func (n *node) digestUse(current map[string]*node, path, name string, visible *v
 	if name == "" {
 		return d.output, true
 	}
-	decls := d.declarations()
+	decls := d.summary.Decls
 	if decls == nil {
 		return cache.Digest{}, false
 	}
@@ -585,19 +585,15 @@ func (n *node) digestUse(current map[string]*node, path, name string, visible *v
 	return digestOf("use", b.Bytes()), true
 }
 
-// declarations returns the digests of the package's declarations, or nil if
-// they are not available.
-func (n *node) declarations() *declarations {
-	n.declsOnce.Do(func() {
-		if n.decls != nil || n.summary.Decls == (cache.Digest{}) {
-			return
-		}
-		var d declarations
-		if ok, err := n.e.cache.GetGob(n.summary.Decls, &d); ok && err == nil {
-			n.decls = &d
-		}
-	})
-	return n.decls
+// recordsUsable reports whether records describe everything that the package
+// observes. They do not if a summary below it is incomplete.
+func (n *node) recordsUsable() bool {
+	if !n.e.records || !n.inMainModule() {
+		return false
+	}
+	usable := true
+	n.closure.each(func(i int) { usable = usable && !n.e.nodes[i].incomplete })
+	return usable
 }
 
 // outside covers what a package observes of its imports apart from single
@@ -644,7 +640,7 @@ type records struct {
 
 // findRecord returns an earlier result that is still valid.
 func (n *node) findRecord(kind string) *record {
-	if !n.e.records || !n.inMainModule() {
+	if !n.recordsUsable() {
 		return nil
 	}
 	var rs records
@@ -674,7 +670,7 @@ func (n *node) findRecord(kind string) *record {
 }
 
 func (n *node) saveRecord(kind string, r record) {
-	if !n.e.records || !n.inMainModule() || !n.usesKnown {
+	if !n.usesKnown {
 		return
 	}
 	r.Outside, r.Uses = n.usesOutside, n.uses
@@ -696,7 +692,7 @@ func (n *node) saveRecord(kind string, r record) {
 // rememberUses computes what the results of an analyzed package depend on.
 // It needs the syntax and types of the package.
 func (n *node) rememberUses() {
-	if !n.e.records || !n.inMainModule() {
+	if !n.recordsUsable() {
 		return
 	}
 	uses := n.findUses(n.identifiers)

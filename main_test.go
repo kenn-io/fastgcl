@@ -674,6 +674,7 @@ linters:
 	before := m.runWith(m.cache)
 	out, err := verify()
 	require.NoError(t, err, out)
+	assert.Contains(t, out, "compared cached results of 3 of 3 packages, with findings for 3")
 
 	m.write(map[string]string{"header.txt": "Something else"})
 	assert.Equal(t, before.findings, m.runWith(m.cache).findings, "the cache hides the change")
@@ -681,4 +682,42 @@ linters:
 	require.Error(t, err)
 	assert.Contains(t, out, "the cache would have hidden a/a.go")
 	assert.Contains(t, out, "goheader")
+}
+
+// A run whose cache writes fail in part must not leave results behind that
+// make a later run miss something.
+func TestFailedCacheWritesDoNotLoseFindings(t *testing.T) {
+	t.Parallel()
+	if os.Getuid() == 0 {
+		t.Skip("root can write to read-only directories")
+	}
+	for part := range 8 {
+		t.Run(fmt.Sprint(part), func(t *testing.T) {
+			t.Parallel()
+			files := chain()
+			files["a/a.go"] = strings.Replace(files["a/a.go"], "{ _, _ = format, args }", "{ fmt.Printf(format, args...) }", 1)
+			files["c/c.go"] = strings.Replace(files["c/c.go"], `"text"`, "1", 1)
+			m := newModule(t, files)
+
+			// Entries are spread over 256 directories. Make every eighth of them
+			// read-only for the first run.
+			var locked []string
+			for i := part; i < 256; i += 8 {
+				dir := filepath.Join(m.cache, fmt.Sprintf("%02x", i))
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				require.NoError(t, os.Chmod(dir, 0o555))
+				locked = append(locked, dir)
+			}
+			m.runWith(m.cache)
+			for _, dir := range locked {
+				require.NoError(t, os.Chmod(dir, 0o755))
+			}
+
+			m.lint()
+			m.write(edited(files, "c/c.go", `"%d", 1`, `"%d", "text"`))
+			m.lint().requireFinding(t, "c.go", "printf")
+			m.write(edited(files, "a/a.go", "// Get returns", "// New is new.\nfunc New() {}\n\n// Get returns"))
+			m.lint()
+		})
+	}
 }

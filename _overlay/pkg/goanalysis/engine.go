@@ -99,8 +99,7 @@ type node struct {
 	output   cache.Digest
 	summary  summary
 
-	declsOnce     sync.Once
-	decls         *declarations
+	incomplete    bool // the summary could not be computed
 	interfaceOnce sync.Once
 	interfaces    map[string]bool
 
@@ -158,9 +157,9 @@ type summary struct {
 	Base  cache.Digest
 	Names []string // package-level names, when Base covers all of them
 
-	Decls      cache.Digest // key of the declarations
-	Package    cache.Digest // see declarations.Package
-	Interfaces []string     // method names of the package's interfaces
+	Decls      *declarations // only for the main module
+	Package    cache.Digest  // see declarations.Package
+	Interfaces []string      // method names of the package's interfaces
 }
 
 func newEngine(log logutils.Log, pkgCache *cache.Cache, loadMode LoadMode, sw *timeutils.Stopwatch,
@@ -426,7 +425,9 @@ func (n *node) process() {
 			return
 		}
 		n.onCPU(func() { n.track("find uses", n.rememberUses) })
-		n.saveRecord(n.summaryKind(), record{Summary: &n.summary})
+		if !n.incomplete {
+			n.saveRecord(n.summaryKind(), record{Summary: &n.summary})
+		}
 		if n.checkOnly {
 			n.saveRecord("checked", record{})
 		}
@@ -446,7 +447,7 @@ func (n *node) summaryKind() string {
 // the same files and sees the same imports.
 func (n *node) reusePlain() bool {
 	p := n.plain
-	if p == nil || !n.sameSrc || n.initial || n.checkOnly || p.err != nil || !p.imported || n.needFacts != p.needFacts {
+	if p == nil || !n.sameSrc || n.initial || n.checkOnly || p.err != nil || p.incomplete || !p.imported || n.needFacts != p.needFacts {
 		return false
 	}
 	seen := map[string]*node{}

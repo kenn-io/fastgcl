@@ -116,7 +116,8 @@ func (n *node) saveSummary() {
 		n.track("summarize", func() { err = n.summarize(&sum) })
 		if err != nil {
 			// Importers may see any change of the package. Leave the summary
-			// out of the cache, which needs all facts.
+			// out of the cache, which needs all facts. This run has them.
+			n.incomplete = true
 			n.e.log.Warnf("Failed to summarize %s: %s", n.pkg.PkgPath, err)
 			n.output = n.key
 			n.summary.Parts = map[string]cache.Digest{"unknown": n.key}
@@ -154,13 +155,9 @@ func (n *node) summarize(sum *summary) error {
 	if err != nil {
 		return err
 	}
-	n.decls = decls
 	sum.Package = decls.Package
 	if n.e.records && n.inMainModule() {
-		sum.Decls = decls.digest(nil)
-		if err := n.e.cache.PutGob(sum.Decls, decls); err != nil {
-			return err
-		}
+		sum.Decls = decls
 	}
 	if sum.Parts, err = n.digest(enc, nil); err != nil {
 		return err
