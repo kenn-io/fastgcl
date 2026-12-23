@@ -84,13 +84,27 @@ var linterWords = sync.OnceValue(func() map[string]bool {
 // the main module that the linted package does not reach. It is true for
 // analyzers that nobody has checked for this.
 func observesMore(a *analysis.Analyzer) bool {
-	return a.Name == "gochecksumtype" || // lists all types of each import
-		a.Run == nil || isUnchecked(a)
+	return a.Run == nil || isUnchecked(a)
 }
 
-// listsPackages names the analyzers that list all declarations of the packages
-// for which they have facts.
-var listsPackages = []string{"interfacecheck"}
+// listsPackages names the analyzers that look at declarations of an import that
+// the package does not reach, but only if they have facts about the import.
+var listsPackages = []string{"interfacecheck", sumTypes}
+
+// sumTypes is an analyzer that has a fact about each package that declares a sum
+// type. For an importer it looks up all variants of the type by name, also those
+// that the importer cannot name. Such a package is therefore never represented
+// by its export data, which leaves them out, and any change to it counts.
+const sumTypes = "gochecksumtype"
+
+func (n *node) declaresSumType() bool {
+	for a, facts := range n.facts {
+		if a.Name == sumTypes && facts != nil && !facts.empty() {
+			return true
+		}
+	}
+	return false
+}
 
 func (e *engine) canUseRecords() bool {
 	seen := map[*analysis.Analyzer]bool{}

@@ -83,6 +83,8 @@ func (s *factSet) load() error {
 	return s.err
 }
 
+func (s *factSet) empty() bool { return s.raw == nil && len(s.sent) == 0 && len(s.m) == 0 }
+
 func decodeFacts(raw []byte) ([]encodedFact, error) {
 	var facts []encodedFact
 	err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&facts)
@@ -255,6 +257,9 @@ func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[strin
 			if err := hashFact(h, f.Fact); err != nil {
 				return nil, err
 			}
+		}
+		if a.Name == sumTypes && len(n.sent[a]) > 0 {
+			fmt.Fprintf(h, "source %x\n", n.own)
 		}
 		parts["facts "+a.Name] = h.Sum()
 	}

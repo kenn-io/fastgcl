@@ -259,6 +259,67 @@ func Remove() { os.Remove("x") }
 	}
 }
 
+const sumTypeConfig = `version: "2"
+linters:
+  default: none
+  enable: [gochecksumtype, errcheck]
+`
+
+// The linter compares a type switch with all variants of the type. The importer
+// that has the switch neither names a new variant nor can it, if the variant is
+// not exported.
+func TestSumTypesOfImports(t *testing.T) {
+	const get = "func Get()"
+	files := map[string]string{
+		".golangci.yml": sumTypeConfig,
+		"shape/shape.go": `package shape
+
+//sumtype:decl
+type Shape interface{ sealed() }
+
+type Circle struct{}
+
+func (Circle) sealed() {}
+
+func Get() Shape { return Circle{} }
+`,
+		"other/other.go": "package other\n\nfunc Do() {}\n",
+		"use/use.go": `package use
+
+import (
+	"example.com/m/other"
+	"example.com/m/shape"
+)
+
+func Use() {
+	other.Do()
+	switch shape.Get().(type) {
+	case shape.Circle:
+	}
+}
+`,
+	}
+	for _, name := range []string{"Square", "square"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m := newModule(t, files)
+			assert.Empty(t, m.lint().findings)
+
+			m.write(edited(files, "other/other.go", "func Do() {}", "func Do() {}\n\nfunc New() {}"))
+			r := m.lint()
+			assert.Empty(t, r.findings)
+			assert.Equal(t, []string{"example.com/m/other"}, r.analyzed, "nothing that use needs has changed")
+
+			m.write(edited(files, "shape/shape.go", get, "type "+name+" struct{}\n\nfunc ("+name+") sealed() {}\n\n"+get))
+			m.lint().requireFinding(t, "use.go", "gochecksumtype", "missing cases for "+name)
+
+			// Interfaces are variants too, but the linter does not ask for them.
+			m.write(edited(files, "shape/shape.go", get, "type "+name+" interface {\n\tShape\n\tmore()\n}\n\n"+get))
+			assert.Empty(t, m.lint().findings)
+		})
+	}
+}
+
 func TestTypeErrorIsReportedUntilFixed(t *testing.T) {
 	t.Parallel()
 	files := chain()
