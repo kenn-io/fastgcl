@@ -410,11 +410,7 @@ func TestDependencyUpdateKeepsOtherPackagesCached(t *testing.T) {
 	assert.Len(t, m.lint().analyzed, 4, "the Go version can change any finding")
 }
 
-// NilAway tracks nil values across packages with large facts of its own.
-func TestNilAwayFollowsFactsAcrossPackages(t *testing.T) {
-	t.Parallel()
-	files := chain()
-	files[".golangci.yml"] = `version: "2"
+const nilawayConfig = `version: "2"
 linters:
   default: none
   enable: [nilaway]
@@ -424,6 +420,12 @@ linters:
         type: module
         settings: {include-pkgs: example.com/m}
 `
+
+// NilAway tracks nil values across packages with large facts of its own.
+func TestNilAwayFollowsFactsAcrossPackages(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	files[".golangci.yml"] = nilawayConfig
 	files["a/a.go"] = "package a\n\n// T is T.\ntype T struct{ N int }\n\n// Get gets.\nfunc Get() *T { return &T{} }\n"
 	files["b/b.go"] = "package b\n\nimport \"example.com/m/a\"\n\n// Wrap wraps.\nfunc Wrap() *a.T { return a.Get() }\n"
 	files["c/c.go"] = "package c\n\nimport \"example.com/m/b\"\n\n// Use uses.\nfunc Use() int { return b.Wrap().N }\n"
@@ -650,6 +652,38 @@ func TestOtherModuleThatImportsTheMainModule(t *testing.T) {
 
 	m.write(edited(files, "a/a.go", "N int", "M int"))
 	m.lint().requireFinding(t, "d.go", "typecheck")
+}
+
+// The first run reads other packages from source, later runs from the cache.
+// What NilAway concludes must be the same, down to the positions it stores.
+func TestFirstAndLaterRunsStoreTheSame(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml": nilawayConfig,
+		"a/a.go": `// Package a passes a result of one function elsewhere to another.
+package a
+
+import "io"
+
+// Read reads the start.
+func Read(r io.Reader) ([]byte, error) { return io.ReadAll(io.LimitReader(r, 10)) }
+`,
+		"b/b.go": `// Package b makes a store what it concluded for importers.
+package b
+
+import (
+	"io"
+
+	"example.com/m/a"
+)
+
+// Read reads.
+func Read(r io.Reader) ([]byte, error) { return a.Read(r) }
+`,
+	})
+	m.runWith(m.cache)
+	m.env = []string{"FASTGCL_VERIFY=1"}
+	m.runWith(m.cache) // fails if a result differs
 }
 
 func TestVerifyFindsWrongCacheEntries(t *testing.T) {

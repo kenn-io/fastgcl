@@ -60,6 +60,7 @@ type engine struct {
 
 	nodes   []*node  // sorted by package ID
 	byTypes sync.Map // *types.Package -> *node
+	byPkg   map[*packages.Package]*node
 
 	records bool // results can be reused by what they depend on, see engine_uses.go
 
@@ -109,10 +110,16 @@ type node struct {
 	uses           []use
 	usesOutside    cache.Digest
 
-	loadTypes sync.Once // loads pkg.Types when the node was not analyzed
+	// Importers see the types and facts of a package as they come from the
+	// cache, also in the run that analyzes it. Cached types have less exact
+	// positions, and linters that compare positions would otherwise conclude
+	// something else in the first run than in later ones.
+	exported  *types.Package
+	typesBlob []byte    // the cached form, until it is read
+	loadTypes sync.Once // sets exported
 	typesErr  error
 	analyzed  bool        // pkg.Types comes from a full type check of the source
-	loaded    atomic.Bool // pkg.Types is complete
+	loaded    atomic.Bool // exported is set
 
 	facts map[*analysis.Analyzer]*factSet
 
@@ -230,6 +237,7 @@ func (e *engine) run(pkgs []*packages.Package) {
 
 func (e *engine) buildGraph(pkgs, check []*packages.Package) {
 	byPkg := map[*packages.Package]*node{}
+	e.byPkg = byPkg
 	var order []*node // dependencies first
 	var visit func(pkg *packages.Package) *node
 	visit = func(pkg *packages.Package) *node {
@@ -417,6 +425,9 @@ func (n *node) process() {
 			debugf("output %s key %x: %x", n.pkg.ID, n.key[:6], n.output[:6])
 		}
 		n.verifyOutput()
+		if n.err == nil && n.imported && !n.incomplete {
+			n.setCachedFacts(n.summary.Facts)
+		}
 		if n.err == nil && n.checkOnly {
 			_ = n.e.cache.PutBlob(n.subkey("checked"), nil) // a miss only costs time
 		}

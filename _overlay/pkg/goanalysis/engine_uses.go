@@ -523,8 +523,8 @@ func (n *node) findUses(identifiers []string) []use {
 	for _, file := range n.pkg.Syntax {
 		for _, spec := range file.Imports {
 			if spec.Name != nil && spec.Name.Name == "." {
-				if imp := n.pkg.Imports[strings.Trim(spec.Path.Value, "`\"")]; imp != nil && imp.Types != nil {
-					whole(imp.Types)
+				if imp := n.pkg.Imports[strings.Trim(spec.Path.Value, "`\"")]; imp != nil {
+					reached[[2]string{imp.PkgPath, ""}] = true
 				}
 			}
 		}

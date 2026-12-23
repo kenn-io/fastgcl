@@ -73,7 +73,6 @@ func (n *node) analyze(factsDone func()) {
 
 	n.onCPU(func() { n.err = n.checkSource(n.e.loadMode, true) })
 	n.analyzed = true
-	n.loaded.Store(true)
 	if n.err == nil && (len(pkg.Errors) != 0 || pkg.IllTyped) {
 		n.err = illTyped(pkg)
 	}
@@ -246,41 +245,51 @@ func (n *node) loadImports() error {
 	return nil
 }
 
-// ensureTypes loads the types of a digested package that was not analyzed.
+// ensureTypes makes the types that importers of a digested package see
+// available as n.exported.
 func (n *node) ensureTypes() error {
-	if n.analyzed {
-		return nil
-	}
 	n.loadTypes.Do(func() {
 		if n.typesErr = n.loadImports(); n.typesErr != nil {
 			return
 		}
 		n.onCPU(func() {
 			defer n.loaded.Store(true)
-			found := false
-			n.track("read types", func() { found = n.readTypes() })
-			if found {
+			read := func() (found bool) {
+				n.track("read types", func() { found = n.readTypes() })
+				return found
+			}
+			if read() {
 				return
 			}
-			n.typesErr = n.checkSource(n.e.loadMode, false)
-			if n.typesErr == nil && !n.pkg.IllTyped {
-				n.saveTypes()
+			if !n.analyzed {
+				n.typesErr = n.checkSource(n.e.loadMode, false)
+				if n.typesErr == nil && !n.pkg.IllTyped {
+					n.saveTypes()
+					if read() {
+						return
+					}
+				}
 			}
+			n.exported = n.pkg.Types
 		})
 	})
 	return n.typesErr
 }
 
 func (n *node) readTypes() bool {
-	raw, err := n.e.cache.GetBlob(n.subkey("types"))
-	if err != nil {
-		return false
+	raw := n.typesBlob
+	n.typesBlob = nil
+	if raw == nil {
+		var err error
+		if raw, err = n.e.cache.GetBlob(n.subkey("types")); err != nil {
+			return false
+		}
 	}
 	view := map[string]*types.Package{}
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
-		if d.pkg.Types != nil {
-			view[d.pkg.PkgPath] = d.pkg.Types
+		if d.exported != nil {
+			view[d.pkg.PkgPath] = d.exported
 		}
 	})
 	pkg, err := gcexportdata.Read(bytes.NewReader(raw), n.pkg.Fset, view, n.pkg.PkgPath)
@@ -288,7 +297,8 @@ func (n *node) readTypes() bool {
 		debugf("types of %s: %s", n.pkg.PkgPath, err)
 		return false
 	}
-	n.setTypes(pkg)
+	n.exported = pkg
+	n.e.byTypes.Store(pkg, n)
 	return true
 }
 
@@ -370,7 +380,7 @@ func (n *node) checkSource(loadMode LoadMode, bodies bool) error {
 			if len(imp.Errors) > 0 {
 				return nil, imp.Errors[0]
 			}
-			return imp.Types, nil
+			return n.e.byPkg[imp].exported, nil
 		}),
 		Error: func(err error) {
 			pkg.Errors = append(pkg.Errors, n.convertError(err)...)

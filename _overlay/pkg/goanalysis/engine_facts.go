@@ -56,7 +56,7 @@ func (s *factSet) facts() map[factKey]analysis.Fact {
 		for _, f := range encoded {
 			key := factKey{typ: factType(f.Fact)}
 			if f.Path != "" {
-				obj, err := objectpath.Object(s.n.pkg.Types, objectpath.Path(f.Path))
+				obj, err := objectpath.Object(s.n.exported, objectpath.Path(f.Path))
 				if err != nil {
 					// The object does not appear in the package's API.
 					continue
@@ -233,6 +233,7 @@ func (n *node) writeTypes() {
 	if err := writeExport(&buf, n.pkg.Fset, n.pkg.Types); err != nil {
 		return // importers load the declarations
 	}
+	n.typesBlob = buf.Bytes()
 	if err := n.e.cache.PutBlob(n.subkey("types"), buf.Bytes()); err != nil {
 		n.e.log.Warnf("Failed to save types of %s: %s", n.pkg.PkgPath, err)
 	}
@@ -273,7 +274,7 @@ func exportedFrom(obj types.Object, pkg *types.Package) bool {
 // indirect importer sees no facts about functions and variables.
 func (n *node) visible(obj types.Object, d *node) bool {
 	if slices.Contains(n.direct, d) {
-		return exportedFrom(obj, d.pkg.Types)
+		return exportedFrom(obj, d.exported)
 	}
 	return n.closure.has(d.index) && exportedFrom(obj, nil)
 }
@@ -365,7 +366,11 @@ func (act *action) allPackageFacts() []analysis.PackageFact {
 	var facts []analysis.PackageFact
 	act.eachFact(func(d *node, k factKey, fact analysis.Fact) {
 		if k.obj == nil {
-			facts = append(facts, analysis.PackageFact{Package: d.pkg.Types, Fact: fact})
+			pkg := d.exported
+			if d == act.n {
+				pkg = d.pkg.Types
+			}
+			facts = append(facts, analysis.PackageFact{Package: pkg, Fact: fact})
 		}
 	})
 	return facts

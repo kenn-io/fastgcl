@@ -79,6 +79,9 @@ a share of CI runs, with the cache that other runs left.
 
 - Messages that name a position in *another* package can show an old line number
   until that package's API or facts change.
+- A finding of NilAway that points into another package has the right line, but
+  always column 1. golangci-lint reports the column in the first run and column 1
+  in later ones.
 - When a package does not type check, golangci-lint cancels the other packages.
   fastgcl lints them and reports both.
 - NilAway, `gochecksumtype` and plugins not listed in `auditedPlugins`
