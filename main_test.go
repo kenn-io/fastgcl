@@ -353,8 +353,8 @@ func TestStatsExplainWhyPackagesWereAnalyzed(t *testing.T) {
 	out := compare(second, first)
 	assert.Regexp(t, `own files or settings +1 `, out)
 	assert.Regexp(t, `imports only +1 `, out)
-	// b and c import a directly, and nothing else about a changed.
-	assert.Regexp(t, `example\.com/m/a +facts printf +true +2 +\S+ +2 +\S+ +0 `, out)
+	// b imports a too, but does not call Logf.
+	assert.Regexp(t, `example\.com/m/a +facts printf +true +1 +\S+ +1 +\S+ +0 `, out)
 	assert.NotRegexp(t, `example\.com/m/a +api `, out)
 
 	assert.NotContains(t, compare(lint(), second), "imports only")

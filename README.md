@@ -21,9 +21,11 @@ replaces that part (`_overlay/pkg/goanalysis/engine*.go`):
 
 - **Nothing is compiled.** Types come from source. Imported packages need only
   their declarations, and those are cached.
-- **A change stops where its effect stops.** The cache key of a package covers
-  its own files and what it can observe of its imports: their API and their
-  analysis facts, without positions. Editing a function body lints one package.
+- **A change stops where its effect stops.** A package is linted again when its
+  own files change, or when a declaration that it uses changes: the type, the
+  value, or what a linter concluded about it. Editing a function body, or adding
+  a method that an importer does not use, lints one package.
+- **`fmt` formats files in parallel**, with its output in the same order.
 - **Formatters remember clean files**, so an edit in a large package formats one
   file.
 - **A dependency update** lints only the packages it affects, unless
@@ -71,6 +73,11 @@ packages that alone made stale. Without the variable nothing is recorded.
   until that package's API or facts change.
 - When a package does not type check, golangci-lint cancels the other packages.
   fastgcl lints them and reports both.
+- NilAway, `gochecksumtype` and plugins not listed in `auditedPlugins`
+  (`main.go`) can look at declarations that a package does not use. When one of
+  them is enabled, any change to an import's API or facts lints the package
+  again. `contextcheck` has nearly the same effect. Run NilAway in a separate
+  configuration.
 - A plugin that reads the requirements in `go.mod` must be added to
   `readsRequirements` in `engine.go`. None of the current plugins does.
 - NilAway gains less. Its facts include unexported functions and positions, so
