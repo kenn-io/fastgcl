@@ -238,11 +238,17 @@ func (c *conversions) function(root ast.Node, results *types.Tuple) {
 		}
 		switch x := x.(type) {
 		case *ast.FuncDecl:
+			// The length of an array in a signature can contain any expression.
+			if x.Recv != nil {
+				c.function(x.Recv, nil)
+			}
+			c.function(x.Type, nil)
 			if f, ok := c.info.Defs[x.Name].(*types.Func); ok && x.Body != nil {
 				c.function(x.Body, f.Signature().Results())
 			}
 			return false
 		case *ast.FuncLit:
+			c.function(x.Type, nil)
 			c.function(x.Body, c.info.TypeOf(x).Underlying().(*types.Signature).Results())
 			return false
 		case *ast.ReturnStmt:

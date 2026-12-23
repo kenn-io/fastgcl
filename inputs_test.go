@@ -171,6 +171,8 @@ type Embeds struct{ T }
 		{"pointer converted from a type parameter", "// F is.\nfunc F[P interface{ *a.T }](p P) *a.U { return (*a.U)(p) }\n", long, []string{"typecheck", "cannot convert"}},
 		{"assertion that depends on a promoted method", "// F is.\nfunc F(v a.Tagged) bool { _, ok := v.(*a.T); return ok }\n", "n int32\n\ttag int", []string{"typecheck", "impossible type assertion"}},
 		{"shortened literal", "// V is.\nvar V = []*a.Plain{{1}}\n", "", []string{"typecheck", "too few values"}},
+		{"conversion in a signature", "// F is.\nfunc F(_ [unsafe.Sizeof((*a.U)((*a.T)(nil)))]int) {}\n", long, []string{"typecheck", "cannot convert"}},
+		{"conversion in the signature of a literal", "// V is.\nvar V = func(_ [unsafe.Sizeof((*a.U)((*a.T)(nil)))]int) {}\n", long, []string{"typecheck", "cannot convert"}},
 		{"offset behind a pointer", "// F is.\nfunc F(t *a.T) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
 		{"offset of a promoted field", "// F is.\nfunc F(t *a.Embeds) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
 		{"comparison", "// F is.\nfunc F(t, u *a.T) bool { return *t == *u }\n", slice, []string{"typecheck", "cannot be compared"}},
