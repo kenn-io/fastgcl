@@ -140,9 +140,9 @@ var edits = map[string][]edit{
 		{
 			"pkg/result/processors/nolint_filter.go",
 			"	return filterIssuesErr(issues, p.shouldPassIssue)\n",
-			"	p.parsed = parseNolintFiles(issues)\n	defer func() { p.parsed = nil }()\n	return filterIssuesErr(issues, p.shouldPassIssue)\n",
+			"	p.files = p.readNolintFiles(issues)\n	defer func() { p.files = nil }()\n	return filterIssuesErr(issues, p.shouldPassIssue)\n",
 		},
-		{"pkg/result/processors/nolint_filter.go", "	fileCache      map[string]*fileData\n", "	fileCache      map[string]*fileData\n	parsed         map[string]parsedFile\n"},
+		{"pkg/result/processors/nolint_filter.go", "	fileCache      map[string]*fileData\n", "	fileCache      map[string]*fileData\n	files          map[string]nolintFile\n"},
 		{
 			"pkg/result/processors/nolint_filter.go",
 			`	// Don't use cached AST because they consume a lot of memory on large projects.
@@ -152,12 +152,10 @@ var edits = map[string][]edit{
 		// Don't report error because it's already must be reporter by typecheck or go/analysis.
 		return fd
 	}
+
+	fd.ignoredRanges = p.buildIgnoredRangesForFile(f, fset, issue.FilePath())
 `,
-			`	fset, f := p.parsed[issue.FilePath()].fset, p.parsed[issue.FilePath()].file
-	if f == nil {
-		return fd
-	}
-`,
+			"	fd.ignoredRanges = p.addNolintFile(p.files[issue.FilePath()])\n",
 		},
 		{"pkg/result/processors/nolint_filter.go", "	\"go/parser\"\n", ""},
 		{
