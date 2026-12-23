@@ -33,11 +33,12 @@ func isTestMain(pkg *packages.Package) bool {
 	return pkg.Name == "main" && strings.HasSuffix(pkg.PkgPath, ".test")
 }
 
-// filesByDir returns the Go files of each package directory, tests included.
+// filesByDir returns the Go files of each package directory, tests included. It
+// covers pkgs and all that they import in the main module.
 func filesByDir(pkgs []*packages.Package) map[string]string {
 	names := map[string]map[string]bool{}
-	for _, pkg := range pkgs {
-		if isTestMain(pkg) {
+	for pkg := range packages.Postorder(pkgs) {
+		if isTestMain(pkg) || pkg.Module == nil || !pkg.Module.Main {
 			continue
 		}
 		for _, f := range pkg.GoFiles {
@@ -74,7 +75,7 @@ func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (map[string]s
 	ch := make(chan listed, 1)
 	go func() {
 		pkgs, err := packages.Load(&packages.Config{
-			Mode:       packages.NeedName | packages.NeedFiles,
+			Mode:       packages.NeedName | packages.NeedFiles | packages.NeedImports | packages.NeedDeps | packages.NeedModule,
 			Tests:      l.cfg.Run.AnalyzeTests,
 			Context:    ctx,
 			BuildFlags: l.makeBuildFlags(),
@@ -94,18 +95,12 @@ func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (map[string]s
 
 // splitPlatform returns the packages to lint and marks the others for type
 // checking only. A package is linted if its files differ from those on the base
-// system, or those of anything in the main module that it imports. An import
-// that the base run does not list counts as different.
+// system, or those of anything in the main module that it imports, directly or
+// through any other package.
 func (l *PackageLoader) splitPlatform(pkgs []*packages.Package, base map[string]string) []*packages.Package {
-	var all []*packages.Package
-	packages.Visit(pkgs, nil, func(pkg *packages.Package) {
-		if pkg.Module != nil && pkg.Module.Main || slices.Contains(pkgs, pkg) {
-			all = append(all, pkg) // imports first
-		}
-	})
-	files := filesByDir(all)
+	files := filesByDir(pkgs)
 	differs := map[*packages.Package]bool{}
-	for _, pkg := range all {
+	for pkg := range packages.Postorder(pkgs) { // imports first
 		for _, f := range pkg.GoFiles {
 			dir := filepath.Dir(f)
 			if files[dir] != base[dir] {

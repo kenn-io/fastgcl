@@ -34,8 +34,11 @@ func newPlatformsCommand() *cobra.Command {
 		Use:   "platforms --goos linux,windows,darwin -- [run flags] [packages]",
 		Short: "Lint the code for several operating systems at once.",
 		Long: "Lint the code for several operating systems at once.\n\n" +
-			"The first system is linted completely. On the others, packages with the same\n" +
-			"files as on the first, also in all that they import, are only type checked.\n\n" +
+			"The first system is linted completely. On the others, a package is only type\n" +
+			"checked if its files are the same as on the first, and those of all packages in\n" +
+			"the main module that it imports. That misses a finding that differs because the\n" +
+			"standard library or another module does. To cover those too, run the linter once\n" +
+			"for each system with GOOS set.\n\n" +
 			"Each system writes its own report files: report.json becomes report.linux.json.",
 		SilenceUsage: true,
 		RunE: func(_ *cobra.Command, args []string) error {

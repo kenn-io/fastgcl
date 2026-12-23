@@ -372,8 +372,9 @@ func (b *builder) version() (string, error) {
 			if d.IsDir() && d.Name() == ".git" {
 				return fs.SkipDir
 			}
-			// All files count, since code can embed any of them.
-			if !d.Type().IsRegular() {
+			// All files count, since code can embed any of them. A link counts as
+			// the file it leads to.
+			if info, err := fs.Stat(os.DirFS(p.Path), path); err != nil || !info.Mode().IsRegular() {
 				return nil
 			}
 			return hashFile(h, os.DirFS(p.Path), path, p.Module+"/"+path)

@@ -525,8 +525,8 @@ func (n *node) computeKey() error {
 	}{{"compiled", pkg.CompiledGoFiles}, {"other", pkg.OtherFiles}, {"ignored", pkg.IgnoredFiles}} {
 		for _, f := range list.files {
 			// File names are quoted, because they can contain anything.
-			if id, ok := immutableFile(pkg.Module, f); ok {
-				fmt.Fprintf(h, "%s %q %s\n", list.kind, id, n.e.moduleSums[pkg.Module.Path+" "+pkg.Module.Version])
+			if id, sum, ok := n.e.immutableFile(pkg.Module, f); ok {
+				fmt.Fprintf(h, "%s %q %s\n", list.kind, id, sum)
 				continue
 			}
 			name := filepath.Base(f)
@@ -565,8 +565,7 @@ func (n *node) computeKey() error {
 	return nil
 }
 
-// readModuleSums returns the checksums that the main modules record. A version
-// that was published twice has two.
+// readModuleSums returns the checksums in the go.sum files of the main modules.
 func readModuleSums(nodes []*node) map[string]string {
 	sums := map[string]string{}
 	seen := map[string]bool{}
@@ -594,18 +593,23 @@ func uniqueDigest() cache.Digest {
 	return digestOf("unique", b[:])
 }
 
-// immutableFile identifies a file of a downloaded module by module version.
-// The go command verifies those files and never changes them.
-func immutableFile(m *packages.Module, file string) (string, bool) {
+// immutableFile identifies a file of a downloaded module by module version and
+// checksum. The go command verifies those files and never changes them. Without a
+// checksum in go.sum, as in some workspaces, the content of the file has to count:
+// a version can be published again.
+func (e *engine) immutableFile(m *packages.Module, file string) (id, sum string, ok bool) {
 	if m == nil || m.Main || m.Replace != nil || m.Version == "" || m.Dir == "" ||
 		!strings.HasSuffix(filepath.ToSlash(m.Dir), "@"+m.Version) {
-		return "", false
+		return "", "", false
+	}
+	if sum = e.moduleSums[m.Path+" "+m.Version]; sum == "" {
+		return "", "", false
 	}
 	rel, err := filepath.Rel(m.Dir, file)
 	if err != nil || !filepath.IsLocal(rel) {
-		return "", false
+		return "", "", false
 	}
-	return m.Path + "@" + m.Version + "/" + filepath.ToSlash(rel), true
+	return m.Path + "@" + m.Version + "/" + filepath.ToSlash(rel), sum, true
 }
 
 // readsRequirements reports whether a checks the dependencies listed in go.mod.

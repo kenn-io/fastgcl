@@ -162,8 +162,14 @@ func TestFileNameWithNewline(t *testing.T) {
 	m.lint().requireFinding(t, "a.go", "errcheck")
 }
 
-// A tag can move. The new content then comes with a new go.sum.
+// A tag can move. The new content then comes with a new checksum.
 func TestRepublishedModuleVersion(t *testing.T) {
+	for _, sums := range []string{"go.sum", "go.work.sum"} {
+		t.Run(sums, func(t *testing.T) { testRepublishedModuleVersion(t, sums) })
+	}
+}
+
+func testRepublishedModuleVersion(t *testing.T, sums string) {
 	t.Parallel()
 	m := newModule(t, map[string]string{
 		".golangci.yml": enable("errcheck"),
@@ -193,14 +199,21 @@ func TestRepublishedModuleVersion(t *testing.T) {
 			"GOPROXY=file://" + filepath.ToSlash(root), "GONOSUMDB=*", "GONOPROXY=none", "GOPRIVATE=",
 			"GOMODCACHE=" + t.TempDir(), "GOFLAGS=-modcacherw",
 		}
-		if err := os.Remove(filepath.Join(m.dir, "go.sum")); err != nil {
-			require.ErrorIs(t, err, os.ErrNotExist)
+		for _, name := range []string{"go.sum", "go.work", "go.work.sum"} {
+			if err := os.Remove(filepath.Join(m.dir, name)); err != nil {
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
 		}
 		cmd := exec.CommandContext(t.Context(), "go", "mod", "tidy")
 		cmd.Dir = m.dir
 		cmd.Env = append(append(os.Environ(), "GOWORK=off"), m.env...)
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
+		if sums != "go.sum" {
+			require.NoError(t, os.Rename(filepath.Join(m.dir, "go.sum"), filepath.Join(m.dir, sums)))
+			m.write(map[string]string{"go.work": "go 1.27\n\nuse .\n"})
+			m.env = append(m.env, "GOWORK=")
+		}
 	}
 	if runtime.GOOS == "windows" {
 		t.Skip("file URLs differ")
@@ -280,6 +293,46 @@ func TestPlatformsLintImportersOfDifferentPackages(t *testing.T) {
 	}
 }
 
+// q sees p only through another module, which imports the main module.
+func TestPlatformsFollowImportsThroughOtherModules(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml":  enable("errcheck"),
+		"go.mod":         "module example.com/m\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n\nreplace example.com/dep => ./dep\n",
+		"dep/go.mod":     "module example.com/dep\n\ngo 1.27\n\nrequire example.com/m v1.0.0\n",
+		"dep/dep.go":     "package dep\n\nimport \"example.com/m/p\"\n\n// Get gets.\nfunc Get() p.T { return p.T{} }\n",
+		"p/p.go":         "// Package p varies.\npackage p\n",
+		"p/p_linux.go":   "package p\n\n// T is.\ntype T struct{}\n\n// Do does it.\nfunc (T) Do() {}\n",
+		"p/p_windows.go": "package p\n\n// T is.\ntype T struct{}\n\n// Do does it.\nfunc (T) Do() error { return nil }\n",
+		"q/q.go":         "// Package q imports dep only.\npackage q\n\nimport \"example.com/dep\"\n\n// Use uses it.\nfunc Use() { dep.Get().Do() }\n",
+	})
+	out, code := m.platforms()
+	assert.Equal(t, 1, code, out)
+	assert.Contains(t, out, "q.go:7")
+}
+
+// Imports that the arguments do not name are compared too.
+func TestPlatformsOnSomePackages(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	files[".golangci.yml"] = enable("errcheck")
+	files["p/p_linux.go"] = "package p\n"
+	files["p/p_windows.go"] = "package p\n"
+	files["q/q.go"] = "package q\n\nimport _ \"example.com/m/p\"\n"
+	m := newModule(t, files)
+	for args, want := range map[string]string{
+		"./b": "Linting 0 packages that differ from linux, type checking 1",
+		"./q": "Linting 1 packages that differ from linux, type checking 0",
+	} {
+		cmd := exec.CommandContext(t.Context(), binary, "platforms", "--goos", "linux,windows", "--", "-v", args)
+		cmd.Dir = m.dir
+		cmd.Env = append(os.Environ(), "GOLANGCI_LINT_CACHE="+m.cache, "GOFLAGS=", "GOWORK=off")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), want, args)
+	}
+}
+
 func TestPlatformsLintDirectoryNamedLikeATest(t *testing.T) {
 	t.Parallel()
 	m := newModule(t, map[string]string{
@@ -353,5 +406,18 @@ func TestVersionCoversPlugins(t *testing.T) {
 	assert.NotEqual(t, first, version(func(b *builder) { b.cfg.Plugins[0].Import = "example.com/lint/other" }))
 	assert.NotEqual(t, first, version(func(b *builder) { b.patched = []string{nilawayModule + "@v1.0.0"} }))
 	write(local, "words.txt", "two\n")
-	assert.NotEqual(t, first, version(func(*builder) {}), "a file that the plugin can embed")
+	second := version(func(*builder) {})
+	assert.NotEqual(t, first, second, "a file that the plugin can embed")
+
+	if runtime.GOOS == "windows" {
+		return // symbolic links need a privilege
+	}
+	target := t.TempDir()
+	write(target, "rules.go", "package lint\n")
+	require.NoError(t, os.Symlink(filepath.Join(target, "rules.go"), filepath.Join(local, "rules.go")))
+	require.NoError(t, os.Symlink("nowhere", filepath.Join(local, "broken.go")))
+	third := version(func(*builder) {})
+	assert.NotEqual(t, second, third)
+	write(target, "rules.go", "package lint\n\nvar Strict = true\n")
+	assert.NotEqual(t, third, version(func(*builder) {}), "the target of a link")
 }
