@@ -12,15 +12,17 @@
   <a href="#known-differences">Known differences</a>
 </p>
 
-**A custom golangci-lint build with a faster engine.**
+**Builds custom golangci-lint binaries that lint again only what an edit affects.**
 
-fastgcl builds a custom golangci-lint binary with a faster engine: after an edit,
-it lints the packages that the edit affects, not everything that imports them. It
+fastgcl builds a custom golangci-lint binary with a faster engine. After an
+edit it usually lints just the changed package, not everything that imports it. It
 reads the same `.custom-gcl.yml` as `golangci-lint custom`, and the binary has the
 same linters, configuration, flags and output.
 
 <p align="center">
-  <img src=".github/assets/terminal.png" width="800" alt="A terminal running custom-gcl on a sample module: findings for Linux, Windows and macOS, then statistics showing one package analyzed again and five read from the cache.">
+  <img src=".github/assets/terminal.png" width="800" alt="A terminal running custom-gcl on a sample module: results for Linux, Windows and macOS, with findings on the first two, then statistics showing one package analyzed again and five read from the cache.">
+  <br>
+  <sub>Linux is linted completely. The others repeat only packages whose files differ, and type check the rest.</sub>
 </p>
 
 ## What you can do
@@ -28,12 +30,15 @@ same linters, configuration, flags and output.
 - **Replace `golangci-lint custom`.** Build from the `.custom-gcl.yml` you
   already have, plugins included. See [Build a linter](#build-a-linter).
 - **Lint less after an edit.** Editing a function body lints one package, not
-  everything that imports it. See [What is different](#what-is-different).
+  everything that imports it. See [What is different](#what-is-different), and
+  [Known differences](#known-differences) for linters that gain less.
 - **Check several operating systems at once.** `custom-gcl platforms` lints the
-  first system completely and the others only where their files differ. See
+  first system completely, the others where their files differ, and type checks
+  the rest. See
   [Several operating systems](#several-operating-systems).
-- **See where the time goes.** Record a run with `FASTGCL_STATS`, and
-  `custom-gcl stats` shows why packages were linted again. See
+- **See where the time goes.** Record runs with `FASTGCL_STATS`.
+  `custom-gcl stats` shows how long each stage took and, given two runs, why
+  packages were linted again. See
   [Finding out where the time goes](#finding-out-where-the-time-goes).
 - **Verify cached results.** `FASTGCL_VERIFY=1` analyzes every package of the
   main module again and fails if a result differs. See
