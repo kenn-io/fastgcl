@@ -162,7 +162,8 @@ var methodPath = regexp.MustCompile(`^([^.]+)\.M(\d+)(.*)$`)
 //
 // The analyzer asks whether types of the importer implement these interfaces. So
 // this covers all methods, embedded ones included, which can come from another
-// package. The types in their signatures count only by identity.
+// package. The types in their signatures count only by identity, but that too can
+// change with another package, see exactIdentity.
 func (n *node) contracts() cache.Digest {
 	marked := map[string]bool{}
 	for a, facts := range n.sent {
@@ -187,23 +188,14 @@ func (n *node) contracts() cache.Digest {
 		if named, ok := obj.Type().(*types.Named); ok {
 			fmt.Fprintf(&b, "parameters %d ", named.TypeParams().Len())
 		}
-		iface := obj.Type().Underlying().(*types.Interface)
-		b.WriteString(typeIdentity(iface))
+		iface := obj.Type().Underlying()
+		// The analyzer tells embedded methods from others. Only the first
+		// description does.
+		b.WriteString(typeIdentity(iface) + " " + exactIdentity(iface))
 		if hasLocalType(iface) {
 			fmt.Fprintf(&b, " local %x", n.key)
 		}
 		b.WriteString("\n")
-		seen := map[types.Type]bool{}
-		for m := range iface.Methods() {
-			fmt.Fprintf(&b, "method %s %s\n", m.Id(), typeIdentity(m.Type()))
-			// An alias is written by name, but it is identical to its target.
-			walkTypes(m.Type(), seen, func(obj *types.TypeName) bool {
-				if alias, ok := obj.Type().(*types.Alias); ok {
-					fmt.Fprintf(&b, "alias %s = %s\n", typeIdentity(alias), typeIdentity(alias.Rhs()))
-				}
-				return false
-			})
-		}
 	}
 	return digestOf("contracts", b.Bytes())
 }

@@ -111,7 +111,7 @@ func TestInterfacesOfMarkedPackages(t *testing.T) {
 	const a, b = "example.com/m/a", "example.com/m/b"
 	files := map[string]string{
 		".golangci.yml": enable("kennlint") + "  settings:\n    custom:\n      kennlint: {type: module}\n",
-		"x/x.go":        "package x\n\n// Core is embedded.\ntype Core interface{ Name() string }\n",
+		"x/x.go":        "package x\n\n// Core is embedded.\ntype Core interface{ Name() string }\n\n// Part is embedded in a parameter.\ntype Part interface{ Do(); More() }\n\n// Key is an alias.\ntype Key = string\n\n// Extra is embedded.\ntype Extra interface{ Extra() }\n",
 		"a/a.go": `package a
 
 import "example.com/m/x"
@@ -151,10 +151,14 @@ func (B) Get(a.T) int { return 0 }
 
 // Extra is optional.
 func (B) Extra() {}
+
+// Visit visits.
+func (B) Visit(interface{ Do() }) {}
 `,
 	}
 	const optional = "// Optional is a part of it.\ntype Optional interface{ Extra() }\n\n"
 	withOptional := edited(files, "a/a.go", "// Other is", optional+"// Other is")["a/a.go"]
+	start := func(old, new string) string { return strings.Replace(withOptional, old, new, 1) }
 	tests := []struct {
 		name             string
 		start            string // a/a.go before the edit
@@ -167,6 +171,9 @@ func (B) Extra() {}
 		{"method of an interface", files["a/a.go"], "a/a.go", "Missing(T)", "Extra()", false, true, []string{a, b}, nil},
 		{"embedded interface of another package", withOptional, "x/x.go", "Name() string", "Name() string; More()", true, false, []string{b}, nil},
 		{"target of an alias", withOptional, "a/a.go", "ID = int", "ID = string", true, false, []string{a, b}, nil},
+		{"target of an alias of an alias", start("ID = int", "ID = x.Key"), "x/x.go", "Key = string", "Key = int", false, true, []string{b}, nil},
+		{"method that is embedded now", withOptional, "a/a.go", "Optional interface{ Extra() }", "Optional interface{ x.Extra }", true, false, []string{a, b}, nil},
+		{"embedded interface in a parameter", start("Get(T) ID", "Get(T) ID\n\tVisit(interface{ x.Part })"), "x/x.go", "Do(); More()", "Do()", false, true, []string{b}, nil},
 		{"mark on another interface", withOptional, "a/a.go", "//\n//kit:interfacecheck\ntype Base", "type Base", true, false, []string{a, b}, nil},
 	}
 	for _, tt := range tests {
