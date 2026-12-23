@@ -161,6 +161,9 @@ func (b *builder) build(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := b.goOutput(ctx, "mod", "edit", "-require", minTools); err != nil {
+		return err
+	}
 	if _, err := b.goOutput(ctx, "mod", "tidy"); err != nil {
 		return err
 	}
@@ -169,6 +172,11 @@ func (b *builder) build(ctx context.Context) error {
 	}
 	return b.compile(ctx)
 }
+
+// minTools is the oldest golang.org/x/tools that can store the types of a
+// package correctly. Older ones forget which package an unexported interface
+// method belongs to. A plugin can require a newer one.
+const minTools = "golang.org/x/tools@v0.53.0"
 
 // auditedPlugins are the plugin modules whose linters observe no more than
 // _overlay/pkg/goanalysis/engine_uses.go accounts for.
