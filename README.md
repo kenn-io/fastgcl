@@ -1,8 +1,45 @@
-# fastgcl
+<h1 align="center">fastgcl</h1>
 
-fastgcl builds a custom golangci-lint binary with a faster engine. It reads the
-same `.custom-gcl.yml` as `golangci-lint custom`, and the binary has the same
-linters, configuration, flags and output.
+<p align="center">
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/kenn-io/fastgcl" alt="Go version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-yellow.svg" alt="License: GPL-3.0"></a>
+  <a href="https://discord.gg/fDnmxB8Wkq"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&amp;logoColor=white" alt="Discord"></a>
+</p>
+
+<p align="center">
+  <a href="#what-is-different">How it works</a> ·
+  <a href="#build-a-linter">Setup Guide</a> ·
+  <a href="#known-differences">Known differences</a>
+</p>
+
+**A custom golangci-lint build with a faster engine.**
+
+fastgcl builds a custom golangci-lint binary with a faster engine: after an edit,
+it lints the packages that the edit affects, not everything that imports them. It
+reads the same `.custom-gcl.yml` as `golangci-lint custom`, and the binary has the
+same linters, configuration, flags and output.
+
+<p align="center">
+  <img src=".github/assets/terminal.png" width="800" alt="A terminal running custom-gcl on a sample module: findings for Linux, Windows and macOS, then statistics showing one package analyzed again and five read from the cache.">
+</p>
+
+## What you can do
+
+- **Replace `golangci-lint custom`.** Build from the `.custom-gcl.yml` you
+  already have, plugins included. See [Build a linter](#build-a-linter).
+- **Lint less after an edit.** Editing a function body lints one package, not
+  everything that imports it. See [What is different](#what-is-different).
+- **Check several operating systems at once.** `custom-gcl platforms` lints the
+  first system completely and the others only where their files differ. See
+  [Several operating systems](#several-operating-systems).
+- **See where the time goes.** Record a run with `FASTGCL_STATS`, and
+  `custom-gcl stats` shows why packages were linted again. See
+  [Finding out where the time goes](#finding-out-where-the-time-goes).
+- **Verify cached results.** `FASTGCL_VERIFY=1` analyzes every package of the
+  main module again and fails if a result differs. See
+  [Checking the cache](#checking-the-cache).
+
+## Build a linter
 
 ```sh
 git clone https://github.com/kenn-io/fastgcl
