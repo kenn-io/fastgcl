@@ -15,9 +15,9 @@
 **Builds custom golangci-lint binaries that lint again only what an edit affects.**
 
 fastgcl builds a custom golangci-lint binary with a faster engine. After an
-edit it usually lints just the changed package, not everything that imports it. It
-reads the same `.custom-gcl.yml` as `golangci-lint custom`, and the binary has the
-same linters, configuration, flags and output.
+edit, it usually lints only the changed packages and the importers that the change
+affects. It reads the same `.custom-gcl.yml` as `golangci-lint custom`, and the
+binary has the same linters, configuration, flags and output.
 
 <p align="center">
   <img src=".github/assets/terminal.png" width="800" alt="A terminal running custom-gcl on a sample module: results for Linux, Windows and macOS, with findings on the first two, then statistics showing one package analyzed again and five read from the cache.">
@@ -34,8 +34,7 @@ same linters, configuration, flags and output.
   [Known differences](#known-differences) for linters that gain less.
 - **Check several operating systems at once.** `custom-gcl platforms` lints the
   first system completely, the others where their files differ, and type checks
-  the rest. See
-  [Several operating systems](#several-operating-systems).
+  the rest. See [Several operating systems](#several-operating-systems).
 - **See where the time goes.** Record runs with `FASTGCL_STATS`.
   `custom-gcl stats` shows how long each stage took and, given two runs, why
   packages were linted again. See
