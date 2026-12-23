@@ -23,6 +23,13 @@ type edit struct {
 	file, old, new string
 }
 
+// optional names the modules that only some builds contain, in a version that
+// the user picks. Their edits only save time, so a version that they do not fit
+// is used as it is.
+var optional = map[string]bool{nilawayModule: true}
+
+const nilawayModule = "go.uber.org/nilaway"
+
 // edits holds the small changes to existing files, by module.
 var edits = map[string][]edit{
 	golangciModule: {
@@ -162,5 +169,143 @@ var NewImporter = importer.Default
 			"	objects map[types.Object]NodeID\n	// objectpath.For sorts the whole package scope on every call; an Encoder does it once.\n	paths objectpath.Encoder\n",
 		},
 		{"unused/unused.go", "objPath, _ := objectpath.For(obj)", "objPath, _ := g.paths.For(obj)"},
+	},
+	// For each package, NilAway merges what it inferred about all imports.
+	// Nearly all of that time went to hashing sites and to copying the result.
+	nilawayModule: {
+		{
+			// Equal sites share one pointer, which is cheap to hash and compare.
+			"inference/primitive.go",
+			"type primitiveSite struct {\n",
+			`type primitiveSite = *siteInfo
+
+var (
+	sitesMu sync.RWMutex
+	sites   = map[siteInfo]*siteInfo{}
+)
+
+// uniqueSite returns the one pointer that stands for all sites equal to s.
+func uniqueSite(s siteInfo) primitiveSite {
+	sitesMu.RLock()
+	p := sites[s]
+	sitesMu.RUnlock()
+	if p != nil {
+		return p
+	}
+	sitesMu.Lock()
+	defer sitesMu.Unlock()
+	if p := sites[s]; p != nil {
+		return p
+	}
+	p = &s
+	sites[s] = p
+	return p
+}
+
+type siteInfo struct {
+`,
+		},
+		{"inference/primitive.go", "func (s *primitiveSite) String() string {", "func (s *siteInfo) String() string {"},
+		{"inference/primitive.go", "	return primitiveSite{\n", "	return uniqueSite(siteInfo{\n"},
+		{"inference/primitive.go", "		Position:   position,\n	}\n", "		Position:   position,\n	})\n"},
+		{"inference/primitive.go", "	\"slices\"\n", "	\"slices\"\n	\"sync\"\n"},
+		{
+			"inference/inferred_map.go",
+			"	return gob.NewDecoder(s2.NewReader(buf)).Decode(&i.mapping)\n",
+			`	if err := gob.NewDecoder(s2.NewReader(buf)).Decode(&i.mapping); err != nil {
+		return err
+	}
+	for _, p := range i.mapping.Pairs {
+		p.Key = uniqueSite(*p.Key)
+		if v, ok := p.Value.(*UndeterminedVal); ok {
+			for _, edges := range []*orderedmap.OrderedMap[primitiveSite, primitiveFullTrigger]{v.Implicants, v.Implicates} {
+				if edges == nil {
+					continue
+				}
+				for _, e := range edges.Pairs {
+					e.Key = uniqueSite(*e.Key)
+				}
+			}
+		}
+	}
+	return nil
+`,
+		},
+		{
+			// The ranges come from a map. In a random order they look changed to
+			// every importer.
+			"diagnostic/nolint.go",
+			"	// Import all nolint ranges from upstream.\n",
+			`	slices.SortFunc(ranges, func(a, b Range) int {
+		return cmp.Or(strings.Compare(a.Filename, b.Filename), cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
+	})
+
+	// Import all nolint ranges from upstream.
+`,
+		},
+		{"diagnostic/nolint.go", "import (\n", "import (\n	\"cmp\"\n"},
+		{
+			// Edges are only ever appended, so the first ones stay a valid copy.
+			"inference/inferred_value.go",
+			`		out := orderedmap.New[primitiveSite, primitiveFullTrigger]()
+		for _, p := range s.Pairs {
+			site, trigger := p.Key, p.Value
+			out.Store(site, trigger)
+		}
+		return out
+`,
+			`		n := len(s.Pairs)
+		return &orderedmap.OrderedMap[primitiveSite, primitiveFullTrigger]{Pairs: s.Pairs[:n:n]}
+`,
+		},
+		{
+			"inference/inferred_value.go",
+			"		for _, p := range newMap.Pairs {\n",
+			"		for _, p := range newMap.Pairs[len(oldMap.Pairs):] { // the others are the old ones\n",
+		},
+		{
+			// Most sites have few edges. Looking through them beats a map.
+			"util/orderedmap/orderedmap.go",
+			"	return &OrderedMap[K, V]{inner: make(map[K]*Pair[K, V])}\n}\n",
+			`	return &OrderedMap[K, V]{}
+}
+
+// maxScan is the largest number of pairs that are searched without a map.
+const maxScan = 8
+
+func (m *OrderedMap[K, V]) find(key K) *Pair[K, V] {
+	if len(m.Pairs) <= maxScan {
+		for _, p := range m.Pairs {
+			if p.Key == key {
+				return p
+			}
+		}
+		return nil
+	}
+	m.rehydrate()
+	return m.inner[key]
+}
+`,
+		},
+		{
+			"util/orderedmap/orderedmap.go",
+			"	m.rehydrate()\n\n	if p := m.inner[key]; p != nil {\n		return p.Value\n	}\n",
+			"	if p := m.find(key); p != nil {\n		return p.Value\n	}\n",
+		},
+		{
+			"util/orderedmap/orderedmap.go",
+			"	m.rehydrate()\n\n	if p := m.inner[key]; p != nil {\n		return p.Value, true\n	}\n",
+			"	if p := m.find(key); p != nil {\n		return p.Value, true\n	}\n",
+		},
+		{
+			"util/orderedmap/orderedmap.go",
+			"	m.rehydrate()\n\n	if p := m.inner[key]; p != nil {\n		p.Value = value\n",
+			"	if p := m.find(key); p != nil {\n		p.Value = value\n",
+		},
+		{
+			"util/orderedmap/orderedmap.go",
+			"	m.inner[key] = p\n",
+			"	if len(m.Pairs) > maxScan+1 {\n		m.inner[key] = p\n	}\n",
+		},
 	},
 }
