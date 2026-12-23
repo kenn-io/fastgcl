@@ -189,6 +189,7 @@ func (n *node) summarize(sum *summary) error {
 			return err
 		}
 		sum.Package = sum.Decls.Package
+		sum.Contracts = n.contracts()
 	}
 	if sum.Parts, err = n.digest(enc, nil); err != nil {
 		return err

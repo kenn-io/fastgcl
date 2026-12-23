@@ -56,7 +56,6 @@ For these, any change to the output counts:
   name
 - packages of the main module that such an outside package imports
 - packages that declare a sum type, if `gochecksumtype` is enabled
-- packages with facts from `interfacecheck`, an analyzer of the kit plugin
 - packages with a `bodyclose:handled` or `exhaustruct:` comment, which these
   linters read in the source of an import
 - everything that an external test package with examples imports, because vet
@@ -64,6 +63,13 @@ For these, any change to the output counts:
 
 For a package that declares a sum type or has such a comment, even a change to a
 function body counts.
+
+### Marked interfaces
+
+`interfacecheck`, an analyzer of the kit plugin, asks whether a type implements
+the interfaces of a package in which one is marked, also if the type's own
+package mentions none of them. So the methods of all exported interfaces in such
+a package count for everything above it. Its other declarations count as usual.
 
 ## The assumption behind it
 

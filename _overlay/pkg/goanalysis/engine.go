@@ -174,6 +174,7 @@ type summary struct {
 
 	Decls      *declarations // only for the main module
 	Package    cache.Digest  // see declarations.Package
+	Contracts  cache.Digest  // see node.contracts
 	Interfaces []string      // method names of the package's interfaces
 
 	// Directives is set if linters of importers read comments of the package.

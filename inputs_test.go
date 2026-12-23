@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,6 +101,101 @@ func TestLintersThatLookBeyondTheImporter(t *testing.T) {
 			check(tt.before)
 			m.write(edited(tt.files, tt.file, tt.old, tt.new))
 			check(tt.after)
+		})
+	}
+}
+
+// interfacecheck asks whether a type implements the interfaces of an import that
+// marks one, although the package of the type mentions none of them.
+func TestInterfacesOfMarkedPackages(t *testing.T) {
+	const a, b = "example.com/m/a", "example.com/m/b"
+	files := map[string]string{
+		".golangci.yml": enable("kennlint") + "  settings:\n    custom:\n      kennlint: {type: module}\n",
+		"x/x.go":        "package x\n\n// Core is embedded.\ntype Core interface{ Name() string }\n",
+		"a/a.go": `package a
+
+import "example.com/m/x"
+
+// ID is an alias.
+type ID = int
+
+// T is a value.
+type T struct{ N int }
+
+// S is unrelated.
+type S struct{ N int }
+
+// Base is the contract.
+//
+//kit:interfacecheck
+type Base interface {
+	x.Core
+	Get(T) ID
+}
+
+// Other is not marked.
+type Other interface{ Missing(T) }
+`,
+		"b/b.go": `package b
+
+import "example.com/m/a"
+
+// B implements a.Base.
+type B struct{}
+
+// Name names it.
+func (B) Name() string { return "" }
+
+// Get gets.
+func (B) Get(a.T) int { return 0 }
+
+// Extra is optional.
+func (B) Extra() {}
+`,
+	}
+	const optional = "// Optional is a part of it.\ntype Optional interface{ Extra() }\n\n"
+	withOptional := edited(files, "a/a.go", "// Other is", optional+"// Other is")["a/a.go"]
+	tests := []struct {
+		name             string
+		start            string // a/a.go before the edit
+		file, old, new   string
+		before, after    bool // whether B lacks an assertion
+		analyzed, cached []string
+	}{
+		{"unrelated struct", files["a/a.go"], "a/a.go", "type S struct{ N int }", "type S struct{ N, M int }", false, false, []string{a}, []string{b}},
+		{"new interface", files["a/a.go"], "a/a.go", "// Other is", optional + "// Other is", false, true, []string{a, b}, nil},
+		{"method of an interface", files["a/a.go"], "a/a.go", "Missing(T)", "Extra()", false, true, []string{a, b}, nil},
+		{"embedded interface of another package", withOptional, "x/x.go", "Name() string", "Name() string; More()", true, false, []string{b}, nil},
+		{"target of an alias", withOptional, "a/a.go", "ID = int", "ID = string", true, false, []string{a, b}, nil},
+		{"mark on another interface", withOptional, "a/a.go", "//\n//kit:interfacecheck\ntype Base", "type Base", true, false, []string{a, b}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			files := maps.Clone(files)
+			files["a/a.go"] = tt.start
+			m := newModule(t, files)
+			check := func(missing bool) report {
+				t.Helper()
+				r := m.lint()
+				if missing {
+					r.requireFinding(t, "b/b.go", "kennlint", "interface assertion")
+				} else {
+					assert.Empty(t, r.findings)
+				}
+				return r
+			}
+			check(tt.before)
+			change := edited(files, tt.file, tt.old, tt.new)
+			if strings.HasPrefix(tt.name, "mark on") {
+				change = edited(change, tt.file, "type Other", "//\n//kit:interfacecheck\ntype Other")
+			}
+			m.write(change)
+			r := check(tt.after)
+			assert.Subset(t, r.analyzed, tt.analyzed)
+			for _, pkg := range tt.cached {
+				assert.NotContains(t, r.analyzed, pkg)
+			}
 		})
 	}
 }

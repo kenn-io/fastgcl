@@ -37,6 +37,10 @@ func TestMain(m *testing.M) {
 				Module:  "go.uber.org/nilaway",
 				Import:  "go.uber.org/nilaway/cmd/gclplugin",
 				Version: "v0.0.0-20261202182446-ebc0be1f5d12",
+			}, {
+				Module:  "go.kenn.io/kit",
+				Import:  "go.kenn.io/kit/lint/gclplugin",
+				Version: "v0.71.0",
 			}}}}
 			if err := b.build(context.Background()); err != nil {
 				fmt.Fprintln(os.Stderr, err)

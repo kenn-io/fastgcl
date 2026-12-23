@@ -93,9 +93,10 @@ func observesMore(a *analysis.Analyzer) bool {
 	return a.Run == nil || isUnchecked(a)
 }
 
-// listsPackages names the analyzers that look at declarations of an import that
-// the package does not reach, but only if they have facts about the import.
-var listsPackages = []string{"interfacecheck", sumTypes}
+// interfaceCheck is an analyzer of the kit plugin. If it has facts about an
+// import, it looks at all interfaces there, also those that the package does not
+// reach. See summary.Contracts.
+const interfaceCheck = "interfacecheck"
 
 // sumTypes is an analyzer that has a fact about each package that declares a sum
 // type. For an importer it looks up all variants of the type by name, also those
@@ -154,6 +155,58 @@ func (e *engine) canUseRecords() bool {
 func (n *node) inMainModule() bool { return n.pkg.Module != nil && n.pkg.Module.Main }
 
 var methodPath = regexp.MustCompile(`^([^.]+)\.M(\d+)(.*)$`)
+
+// contracts covers what [interfaceCheck] observes of a package that it has facts
+// about: which types have a fact, and the methods of all exported interfaces. The
+// digest is zero if there is no such fact.
+//
+// The analyzer asks whether types of the importer implement these interfaces. So
+// this covers all methods, embedded ones included, which can come from another
+// package. The types in their signatures count only by identity.
+func (n *node) contracts() cache.Digest {
+	marked := map[string]bool{}
+	for a, facts := range n.sent {
+		if a.Name == interfaceCheck {
+			for _, f := range facts {
+				marked[f.Path] = true
+			}
+		}
+	}
+	if len(marked) == 0 {
+		return cache.Digest{}
+	}
+
+	var b bytes.Buffer
+	scope := n.pkg.Types.Scope()
+	for _, name := range scope.Names() {
+		obj, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || !types.IsInterface(obj.Type()) || !obj.Exported() && !marked[name] {
+			continue
+		}
+		fmt.Fprintf(&b, "interface %s marked %t alias %t ", name, marked[name], obj.IsAlias())
+		if named, ok := obj.Type().(*types.Named); ok {
+			fmt.Fprintf(&b, "parameters %d ", named.TypeParams().Len())
+		}
+		iface := obj.Type().Underlying().(*types.Interface)
+		b.WriteString(typeIdentity(iface))
+		if hasLocalType(iface) {
+			fmt.Fprintf(&b, " local %x", n.key)
+		}
+		b.WriteString("\n")
+		seen := map[types.Type]bool{}
+		for m := range iface.Methods() {
+			fmt.Fprintf(&b, "method %s %s\n", m.Id(), typeIdentity(m.Type()))
+			// An alias is written by name, but it is identical to its target.
+			walkTypes(m.Type(), seen, func(obj *types.TypeName) bool {
+				if alias, ok := obj.Type().(*types.Alias); ok {
+					fmt.Fprintf(&b, "alias %s = %s\n", typeIdentity(alias), typeIdentity(alias.Rhs()))
+				}
+				return false
+			})
+		}
+	}
+	return digestOf("contracts", b.Bytes())
+}
 
 // describe computes the digests of the declarations of an analyzed package.
 // It leaves out facts if withFacts is false.
@@ -698,10 +751,11 @@ func (n *node) outside() cache.Digest {
 		if behind.has(i) || d.summary.Directives {
 			fmt.Fprintf(&b, "whole %x\n", d.output)
 		}
-		for _, a := range listsPackages {
-			if d.summary.Facts[a] != nil {
-				fmt.Fprintf(&b, "%s %x\n", a, d.output)
-			}
+		if d.summary.Facts[sumTypes] != nil {
+			fmt.Fprintf(&b, "%s %x\n", sumTypes, d.output)
+		}
+		if d.summary.Facts[interfaceCheck] != nil {
+			fmt.Fprintf(&b, "%s %x\n", interfaceCheck, d.summary.Contracts)
 		}
 	})
 	return digestOf("outside", b.Bytes())
