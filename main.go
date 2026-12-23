@@ -29,7 +29,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-//go:embed all:_overlay
+//go:embed all:_overlay all:_gosec
 var overlay embed.FS
 
 type config struct {
@@ -259,7 +259,14 @@ func (b *builder) unpack(ctx context.Context, module, version, dir string) error
 			return err
 		}
 	}
-	return nil
+	if added[module] == "" {
+		return nil
+	}
+	files, err := fs.Sub(overlay, added[module])
+	if err != nil {
+		return err
+	}
+	return copyTree(files, dir)
 }
 
 // copyTree copies files as writable; the module cache is read-only.

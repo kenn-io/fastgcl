@@ -29,6 +29,11 @@ var optional = map[string]bool{nilawayModule: true}
 
 const nilawayModule = "go.uber.org/nilaway"
 
+const gosecModule = "github.com/securego/gosec/v2"
+
+// added names the directories with new files for other modules.
+var added = map[string]string{gosecModule: "_gosec"}
+
 // edits holds the small changes to existing files, by module.
 var edits = map[string][]edit{
 	golangciModule: {
@@ -312,6 +317,17 @@ type visitor struct {
 		},
 		{"forbidigo/forbidigo.go", "selectorText, typeAndValue.Type.String(), srcText", "selectorText, typeAndValue.Type, srcText"},
 		{"forbidigo/forbidigo.go", "selectorText, object.Type().String(), srcText", "selectorText, object.Type(), srcText"},
+	},
+	gosecModule: {
+		{
+			// cha.CallGraph asks for each method of an interface again which types
+			// implement all of it. With a large interface, that takes longer than
+			// all other linters together.
+			"internal/ssautil/package_analysis_cache.go",
+			"		c.callGraph = cha.CallGraph(c.ssa.SrcFuncs[0].Prog)\n",
+			"		c.callGraph = chaCallGraph(c.ssa.SrcFuncs[0].Prog)\n",
+		},
+		{"internal/ssautil/package_analysis_cache.go", "	\"golang.org/x/tools/go/callgraph/cha\"\n", ""},
 	},
 	"github.com/sanposhiho/wastedassign/v2": {
 		{
