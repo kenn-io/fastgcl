@@ -46,6 +46,10 @@ So private fields count if the package
 They always count on systems with 32 bits, where linters look at the alignment of
 fields.
 
+A private field can hide a private method that the struct gets from an embedded
+one, and then the type no longer implements an interface. So the names of such
+methods always count.
+
 ### Methods
 
 Methods are treated apart, because most new methods do not matter to most

@@ -189,6 +189,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 			}
 			underlying := named.Underlying()
 			if s, ok := underlying.(*types.Struct); ok {
+				describePromoted(b, named, s)
 				if visible, private := withoutPrivate(s, pkg); private {
 					all := typeIdentity(s)
 					if hasLocalType(s) {
@@ -336,6 +337,24 @@ func describeMethods(b *bytes.Buffer, t *types.Named) {
 	fmt.Fprintf(b, " exported methods %t", exported)
 	if s, ok := t.Underlying().(*types.Struct); ok && s.NumFields() == 0 {
 		fmt.Fprintf(b, " methods %d", t.NumMethods())
+	}
+}
+
+// describePromoted writes the private methods that a struct gets from embedded
+// fields. A private field with the same name hides such a method, and then the
+// type no longer implements an interface that has it.
+func describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
+	embeds := false
+	for f := range s.Fields() {
+		embeds = embeds || f.Embedded()
+	}
+	if !embeds {
+		return
+	}
+	for m := range types.NewMethodSet(types.NewPointer(t)).Methods() {
+		if len(m.Index()) > 1 && !m.Obj().Exported() {
+			fmt.Fprintf(b, " promotes %s", m.Obj().Id())
+		}
 	}
 }
 

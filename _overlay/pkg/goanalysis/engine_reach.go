@@ -148,6 +148,8 @@ func (w *reachWalker) walk(t types.Type, how reach) {
 		for term := range t.Terms() {
 			w.walk(term.Type(), how)
 		}
+	case *types.TypeParam:
+		w.walk(t.Constraint(), how) // a value can have any type that this allows
 	}
 }
 
@@ -189,7 +191,7 @@ func pointees(info *types.Info, files []*ast.File) map[ast.Expr]bool {
 
 // eachConverted calls f with the type of each expression that is converted to
 // an interface, implicitly or not, and with both types of any other conversion.
-// It may call f with more types, but it must not leave one out.
+// A literal of a struct that has only a pointer type counts as well. It may call f with more types, but it must not leave one out.
 func eachConverted(info *types.Info, files []*ast.File, f func(types.Type)) {
 	c := conversions{info: info, found: f}
 	for _, file := range files {
@@ -363,7 +365,10 @@ func (c *conversions) call(call *ast.CallExpr) {
 func (c *conversions) literal(lit *ast.CompositeLit) {
 	t := c.info.TypeOf(lit)
 	if p, ok := t.Underlying().(*types.Pointer); ok {
-		t = p.Elem() // the type of an inner literal can be left out, as in []*T{{}}
+		// The type of an inner literal can be left out, as in []*T{{}}. Nothing
+		// else shows that there is a value of T.
+		t = p.Elem()
+		c.found(t)
 	}
 	c.eachTerm(t, func(t types.Type) {
 		for i, value := range lit.Elts {
