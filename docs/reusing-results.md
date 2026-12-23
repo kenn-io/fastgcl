@@ -1,0 +1,104 @@
+# When a result is reused
+
+A wrongly reused result hides a finding, and a missing finding looks like clean
+code. That makes this the riskiest part of fastgcl. The code is in
+[engine_uses.go](../_overlay/pkg/goanalysis/engine_uses.go) and `node.process` in
+[engine.go](../_overlay/pkg/goanalysis/engine.go). For the terms used here, see
+[How fastgcl works](how-it-works.md#terms).
+
+## Three steps
+
+For each package, the engine tries these in order:
+
+1. **Same key.** The key covers the package's own files and settings, and the
+   output of every package it imports, directly or not. If the cache has a
+   result for this key, the engine uses it.
+2. **Same uses.** The output of an import changed, but perhaps not in a way that
+   matters here. The engine keeps up to six earlier results for the package's
+   current files. Each one lists the declarations it depended on, with a hash of
+   each. If all those hashes are the same now, the engine uses that result.
+3. **Lint the package.** Afterwards the engine stores the result under its key,
+   together with the list for step 2.
+
+## What counts as a use
+
+A package uses a declaration if its code refers to it, or if the type of
+something in its code leads there. A type leads to its fields, and to the types
+of those fields. The hash of a declaration covers its type, its value if it is a
+constant, and the facts about it.
+
+This detailed list covers only packages of the main module.
+
+### Methods
+
+Methods are treated apart, because most new methods do not matter to most
+importers. A method counts if its name
+
+- occurs as an identifier in the package,
+- is a method name of an interface that the package can see, because the method
+  can decide whether a type implements that interface, or
+- occurs in a string literal in the source of a linter.
+
+The last rule exists because linters look up methods by name. As a result,
+adding a method with a common name such as `Format` lints all importers that
+reach the type, while `Frobnicate` lints none.
+
+### What counts as a whole
+
+For these, any change to the output counts:
+
+- packages outside the main module, because linters look up their declarations by
+  name
+- packages of the main module that such an outside package imports
+- packages that declare a sum type, if `gochecksumtype` is enabled
+- packages with facts from `interfacecheck`, an analyzer of the kit plugin
+
+For a package that declares a sum type, even a change to a function body counts.
+
+## The assumption behind it
+
+Step 2 is correct only if every analyzer looks at nothing beyond these uses. An
+analyzer that lists all declarations of an import breaks the assumption.
+
+- **Plugins** are not trusted. If one is enabled that `auditedPlugins` in
+  [plugins.go](../_overlay/pkg/goanalysis/plugins.go) does not list, step 2 is
+  off for the whole run. This is why NilAway belongs in a configuration of its
+  own.
+- **Linters that come with golangci-lint are trusted**, new ones included.
+  Nothing in the build notices a new linter that looks further. Someone has to
+  check, as [Moving to a new golangci-lint release](upgrading.md) describes.
+
+## What each check can find
+
+| Check | Compares | Misses |
+| --- | --- | --- |
+| `go test .` | A cached run with an empty-cache run, for small modules and chosen edits | Edits and linters that no test covers |
+| `FASTGCL_VERIFY=1` | Cached results with new ones, on your code | What fastgcl gets wrong with an empty cache too |
+| Comparing with golangci-lint | All findings with a stock build | What only a later, cached run gets wrong |
+
+`FASTGCL_VERIFY` compares fastgcl with itself. It passes if the cached result and
+the new result are wrong in the same way.
+
+That happened with `gochecksumtype`. The linter reports a type switch that does
+not cover all variants of a sum type. If the missing variant was a private type
+of another package, golangci-lint reported it and fastgcl did not, even with an
+empty cache, because the types that importers got left the variant out. Running
+with `FASTGCL_VERIFY` reported no difference. Only a comparison with
+golangci-lint shows a bug of this kind. It was fixed in
+[#8](https://github.com/kenn-io/fastgcl/pull/8).
+
+## Earlier mistakes
+
+Each of these hid a finding or a type error, or could have. All have a test now.
+
+- Two types printed the same but differed, because a private field or method
+  belongs to the package that declares it.
+- A module outside the main module imported it and held one of its types.
+- A cache write failed, and the rest was stored as if it were complete.
+- An unchecked plugin registered an analyzer from one of its dependencies, and
+  the engine trusted it.
+- A variant of a sum type was private to its package.
+
+When you find another one, write the test first. It should fail because a cached
+run and an empty-cache run differ, or because a finding that golangci-lint
+reports is missing.

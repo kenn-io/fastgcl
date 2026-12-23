@@ -34,6 +34,9 @@ replaces that part (`_overlay/pkg/goanalysis/engine*.go`):
 It also fixes two slow spots in linters: `unused` sorted the whole package scope
 once per object, and `revive` compiled the standard library to type check.
 
+[How fastgcl works](docs/how-it-works.md) explains the build and the engine, with
+an example of what each edit lints again.
+
 ## Several operating systems
 
 ```sh
@@ -75,6 +78,10 @@ package of the main module, also those it could have reused, and fails with a
 list of differences. It takes about as long as a run without a cache. Use it for
 a share of CI runs, with the cache that other runs left.
 
+This compares fastgcl with itself, so it cannot find a finding that fastgcl also
+misses with an empty cache. Only a comparison with golangci-lint can.
+[When a result is reused](docs/reusing-results.md) has the rule and its limits.
+
 ## Known differences
 
 - Messages that name a position in *another* package can show an old line number
@@ -113,7 +120,8 @@ go run . -config path/to/.custom-gcl.yml -source /tmp/gcl
 with a cache reports exactly what a run without one reports. Set
 `FASTGCL_BINARY` to test an existing binary.
 
-To move to a new golangci-lint release, change `golangciVersion`, run the tests,
-and compare all findings on a large repository against a stock build.
+To move to a new golangci-lint release, follow
+[the upgrade steps](docs/upgrading.md). The build cannot tell whether a new linter
+is safe to cache, so a person has to check.
 
 golangci-lint is licensed under the GPL-3.0, and so is this repository.
