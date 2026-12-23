@@ -93,6 +93,7 @@ type node struct {
 	initial   bool   // linted
 	checkOnly bool   // type checked with function bodies, not linted
 	needFacts bool   // a linted package may import it
+	tracked   bool   // see isTracked
 
 	// The go command lists a package again for each test binary in which the
 	// package or something below it includes test files.
@@ -172,9 +173,13 @@ type summary struct {
 	Base  cache.Digest
 	Names []string // package-level names, when Base covers all of them
 
-	Decls      *declarations // only for the main module
-	Package    cache.Digest  // see declarations.Package
-	Interfaces []string      // method names of the package's interfaces
+	// These are only for tracked packages.
+	Decls        *declarations
+	Package      cache.Digest // see declarations.Package
+	PackageFacts bool         // whether Package covers a fact
+	Lookups      cache.Digest // see declarations.lookups
+
+	Interfaces []string // method names of the package's interfaces
 
 	// Directives is set if linters of importers read comments of the package.
 	// Its output then covers its source.
@@ -257,6 +262,7 @@ func (e *engine) buildGraph(pkgs, check []*packages.Package) {
 			return n
 		}
 		n := &node{e: e, pkg: pkg, digested: make(chan struct{})}
+		n.tracked = n.isTracked()
 		byPkg[pkg] = n
 		if e.loadMode >= LoadModeTypesInfo {
 			for _, path := range slices.Sorted(maps.Keys(pkg.Imports)) {

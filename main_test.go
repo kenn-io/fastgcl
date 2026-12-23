@@ -221,6 +221,7 @@ func TestIncrementalRunsMatchColdRuns(t *testing.T) {
 		{"method with a name that linters know", [3]string{"a/a.go", "// Get", "// Format it.\nfunc (T) Format() {}\n\n// Get"}, []string{a, b, c}, nil},
 		// The API stays the same in these two. Only an analysis fact changes.
 		{"printf wrapper fact", [3]string{"a/a.go", "{ _, _ = format, args }", "{ fmt.Printf(format, args...) }"}, []string{a, c}, []string{"c.go", "printf", "wrong type"}},
+		{"deprecated package", [3]string{"a/a.go", "// Package a is the bottom.", "// Package a is the bottom.\n//\n// Deprecated: use another."}, []string{a, b, c}, []string{"b.go", "SA1019", "a is deprecated"}},
 		{"deprecation fact", [3]string{"a/a.go", "// Do does it.", "// Do does it.\n//\n// Deprecated: do not."}, []string{a, b}, []string{"b.go", "SA1019"}},
 	}
 	for _, tt := range tests {

@@ -177,6 +177,97 @@ type Embeds struct{ T }
 	}
 }
 
+// Package d uses a few declarations of another module, dep. It also uses a package
+// that a linter names, and so does e. Each edit is to another module.
+func TestUsesOfOtherModules(t *testing.T) {
+	const testify = "github.com/stretchr/testify"
+	files := map[string]string{
+		".golangci.yml": enable("staticcheck, testifylint"),
+		"go.mod": "module example.com/m\n\ngo 1.27\n\nrequire (\n\texample.com/dep v1.0.0\n\t" + testify + " v1.0.0\n)\n\n" +
+			"replace example.com/dep => ./dep\n\nreplace " + testify + " => ./testify\n",
+		"dep/go.mod":               "module example.com/dep\n\ngo 1.27\n",
+		"testify/go.mod":           "module " + testify + "\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n",
+		"testify/assert/assert.go": "package assert\n\nimport \"example.com/dep/inner\"\n\n// Holder has a part.\ntype Holder struct{ Part inner.Part }\n\n// Frob is not in the real package.\nfunc Frob(t, v any, msgAndArgs ...any) bool { return t == v && msgAndArgs == nil }\n",
+		"dep/inner/inner.go":       "package inner\n\n// Part is a part of dep.T.\ntype Part struct{ N int }\n",
+		"dep/other/other.go":       "package other\n\n// F is not used yet.\nfunc F() {}\n",
+		"e/e.go":                   "package e\n\nimport \"github.com/stretchr/testify/assert\"\n\n// Seen is a set.\nvar Seen = map[assert.Holder]bool{}\n",
+		"dep/dep.go": `// Package dep is a dependency.
+package dep
+
+import "example.com/dep/inner"
+
+// T is a value.
+type T struct{ Part inner.Part }
+
+// Do does it.
+func Do() {}
+
+// Unused is not used.
+type Unused struct{ N int }
+`,
+		"d/d.go": `package d
+
+import (
+	"example.com/dep"
+	"github.com/stretchr/testify/assert"
+)
+
+// Same compares.
+func Same(a, b dep.T) bool {
+	dep.Do()
+	return a == b && assert.Frob(a, b, "")
+}
+`,
+	}
+	tests := []struct {
+		name, file, old, new string
+		cached               bool
+		finding              []string
+	}{
+		{"name that a linter looks up", "dep/dep.go", "// Unused is", "// Database is new.\nfunc Database() {}\n\n// Unused is", false, nil},
+		{"declaration that nobody uses", "dep/dep.go", "Unused struct{ N int }", "Unused struct{ N, M int }", true, nil},
+		{"new indirect package", "dep/dep.go", "import \"example.com/dep/inner\"\n", "import (\n\t\"example.com/dep/inner\"\n\t_ \"example.com/dep/other\"\n)\n", true, nil},
+		{"used function", "dep/dep.go", "// Do does it.", "// Do does it.\n//\n// Deprecated: do not.", false, []string{"d/d.go", "SA1019", "dep.Do"}},
+		{"imported package", "dep/dep.go", "// Package dep is a dependency.", "// Package dep is a dependency.\n//\n// Deprecated: use another.", false, []string{"d/d.go", "SA1019", "example.com/dep is deprecated"}},
+		{"part of a type in an indirect package", "dep/inner/inner.go", "N int", "N []int", false, []string{"d/d.go", "typecheck", "cannot be compared"}},
+		{"part of a type in a package that a linter names", "dep/inner/inner.go", "N int", "N []int", false, []string{"e/e.go", "typecheck", "map key"}},
+		{"name that a linter builds", "testify/assert/assert.go", "// Frob is", "// Frobf is new.\nfunc Frobf(t, v any, msg string, args ...any) bool { return Frob(t, v, msg, args) }\n\n// Frob is", false, []string{"d/d.go", "testifylint", "empty message"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := newModule(t, files)
+			require.Empty(t, m.lint().findings)
+			m.write(edited(files, tt.file, tt.old, tt.new))
+			r := m.lint()
+			if tt.finding == nil {
+				assert.Empty(t, r.findings)
+			} else {
+				r.requireFinding(t, tt.finding...)
+			}
+			assert.Equal(t, tt.cached, len(r.analyzed) == 0, "analyzed %v", r.analyzed)
+		})
+	}
+}
+
+func TestLookupsOfLinters(t *testing.T) {
+	names, paths := map[string]bool{}, map[string]bool{}
+	require.NoError(t, findLookups("x.go", []byte(`package x
+
+import _ "example.com/imported/pkg"
+
+var _ = []string{
+	"Database",
+	"net/http.Response",
+	"(*example.com/sql/v2.DB).Close",
+	"a sentence with Words and example.com/some/path in it",
+	`+"`raw/path.Name`"+`,
+}
+`), names, paths))
+	assert.Equal(t, map[string]bool{"Database": true, "Response": true, "DB": true, "Close": true, "com": true, "Name": true}, names)
+	assert.Equal(t, map[string]bool{"example.com/sql/v2": true, "example.com/some/path": true}, paths)
+}
+
 func TestRuleFilesCanAskForAnyMethod(t *testing.T) {
 	t.Parallel()
 	const api = "package a\n\n// T is.\ntype T struct{ N int }\n\n// Reset does nothing.\nfunc (T) Reset() {}\n"

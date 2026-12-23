@@ -19,9 +19,10 @@ that decides when a result can be reused has [its own page](reusing-results.md).
 4. Add the plugins from `.custom-gcl.yml`.
 5. Download and edit several linter modules in the same way, at the versions that
    Go selected after step 4. gosec also gets the files in `_gosec`.
-6. Collect every identifier that occurs in a string literal of the source. The
-   engine embeds this list, and [the reuse rule](reusing-results.md#methods)
-   needs it.
+6. Collect the identifiers and import paths that occur in the string literals of
+   the source. The engine embeds these lists, and the reuse rule needs them for
+   [methods](reusing-results.md#methods) and for
+   [other modules](reusing-results.md#what-linters-look-up-by-name).
 7. Compile. The version of the binary includes a hash of all compiled packages in
    it, so a binary with other linters never reads the cache of this one. The same
    build has the same version on every machine.

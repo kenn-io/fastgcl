@@ -14,6 +14,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"maps"
 	"os"
@@ -23,6 +26,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -204,19 +208,25 @@ var (
 	identifier    = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 )
 
-// writeWords generates the word list that engine_uses.go embeds.
+// writeWords generates the lists of what the linters mention, which
+// engine_uses.go embeds: words, names and import paths.
 func (b *builder) writeWords(ctx context.Context) error {
 	dir := filepath.Join(b.main, "pkg", "goanalysis")
-	// go list needs the embedded file to exist.
-	words := filepath.Join(dir, "linter_words.txt")
-	if err := os.WriteFile(words, nil, 0o644); err != nil {
-		return err
+	write := func(list string, found map[string]bool) error {
+		text := strings.Join(slices.Sorted(maps.Keys(found)), "\n") + "\n"
+		return os.WriteFile(filepath.Join(dir, "linter_"+list+".txt"), []byte(text), 0o644)
+	}
+	words, names, paths := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	lists := map[string]map[string]bool{"words": words, "names": names, "paths": paths}
+	for list, found := range lists { // go list needs the embedded files to exist
+		if err := write(list, found); err != nil {
+			return err
+		}
 	}
 	files, err := b.goOutput(ctx, "list", "-deps", "-f", `{{if not .Standard}}{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{end}}`, "./cmd/golangci-lint")
 	if err != nil {
 		return err
 	}
-	found := map[string]bool{}
 	for file := range strings.FieldsFuncSeq(files, func(r rune) bool { return r == '\n' || r == '\r' }) {
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -224,11 +234,63 @@ func (b *builder) writeWords(ctx context.Context) error {
 		}
 		for _, literal := range stringLiteral.FindAll(data, -1) {
 			for _, word := range identifier.FindAll(literal, -1) {
-				found[string(word)] = true
+				words[string(word)] = true
 			}
 		}
+		if filepath.Dir(filepath.FromSlash(file)) == dir {
+			continue // the engine is not a linter
+		}
+		if err := findLookups(file, data, names, paths); err != nil {
+			return err
+		}
 	}
-	return os.WriteFile(words, []byte(strings.Join(slices.Sorted(maps.Keys(found)), "\n")+"\n"), 0o644)
+	for list, found := range lists {
+		if err := write(list, found); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var (
+	wholeName  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	afterDot   = regexp.MustCompile(`\.([A-Za-z_][A-Za-z0-9_]*)`)
+	importPath = regexp.MustCompile(`[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[A-Za-z0-9_~-]+(?:\.[a-z0-9]+)*)+`)
+)
+
+// findLookups finds what a linter can look up in the types of an import: names
+// such as "Database" or "path.Database", and import paths. What the file itself
+// imports does not count.
+func findLookups(file string, data []byte, names, paths map[string]bool) error {
+	syntax, err := parser.ParseFile(token.NewFileSet(), file, data, parser.SkipObjectResolution)
+	if err != nil {
+		return err
+	}
+	ast.Inspect(syntax, func(x ast.Node) bool {
+		if _, ok := x.(*ast.ImportSpec); ok {
+			return false
+		}
+		lit, ok := x.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		text, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return true
+		}
+		for _, p := range importPath.FindAllString(text, -1) {
+			paths[p] = true
+		}
+		if wholeName.MatchString(text) {
+			names[text] = true
+		} else if !strings.ContainsAny(text, " \t\n") {
+			for _, m := range afterDot.FindAllStringSubmatch(text, -1) {
+				names[m[1]] = true
+			}
+		}
+		return true
+	})
+	return nil
 }
 
 var errNoMatch = errors.New("cannot patch")
