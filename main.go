@@ -249,7 +249,7 @@ func (b *builder) unpack(ctx context.Context, module, version, dir string) error
 	for _, e := range edits[module] {
 		path := filepath.Join(dir, filepath.FromSlash(e.file))
 		data, err := os.ReadFile(path)
-		if err != nil {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		if n := strings.Count(string(data), e.old); n != 1 {

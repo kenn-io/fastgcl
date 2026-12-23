@@ -388,10 +388,15 @@ func TestPatchFailsWhenUpstreamChanged(t *testing.T) {
 	const module = "github.com/mgechev/revive"
 	saved := edits[module]
 	t.Cleanup(func() { edits[module] = saved })
-	edits[module] = []edit{{"lint/package.go", "no such text", ""}}
-	b := builder{work: t.TempDir()}
-	err := b.unpack(t.Context(), module, "v1.17.1", filepath.Join(b.work, "revive"))
-	require.ErrorContains(t, err, "expected text 0 times")
+	for name, file := range map[string]string{"text": "lint/package.go", "file": "lint/no_such_file.go"} {
+		t.Run(name, func(t *testing.T) {
+			edits[module] = []edit{{file, "no such text", ""}}
+			b := builder{work: t.TempDir()}
+			err := b.unpack(t.Context(), module, "v1.17.1", filepath.Join(b.work, "revive"))
+			require.ErrorIs(t, err, errNoMatch)
+			require.ErrorContains(t, err, "expected text 0 times")
+		})
+	}
 }
 
 func TestDependencyUpdateKeepsOtherPackagesCached(t *testing.T) {
