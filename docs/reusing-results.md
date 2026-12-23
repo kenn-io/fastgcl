@@ -38,9 +38,10 @@ returns, and then a new private field changes nothing that a linter reports.
 
 So private fields count if the package
 
-- has a value of the type anywhere, also as a part of another value, or
+- has a value of the type anywhere, also as a part of another value,
 - converts a pointer to it to an interface or another type. `Printf` prints what a
-  pointer leads to, so vet looks there too.
+  pointer leads to, so vet looks there too, or
+- asks for the offset of one of its fields with `unsafe.Offsetof`.
 
 They always count on systems with 32 bits, where linters look at the alignment of
 fields.

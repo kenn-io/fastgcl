@@ -109,8 +109,8 @@ func TestLintersThatLookBeyondTheImporter(t *testing.T) {
 // A private field counts for an importer only if it has a value of the struct, or
 // converts a pointer to it.
 func TestPrivateFieldsOfImports(t *testing.T) {
-	const imports = "package b\n\nimport (\n\t\"bytes\"\n\t\"encoding/binary\"\n\t\"fmt\"\n\n\t\"example.com/m/a\"\n)\n\n" +
-		"var _, _, _ = bytes.NewReader, binary.Size, fmt.Print\n\n"
+	const imports = "package b\n\nimport (\n\t\"bytes\"\n\t\"encoding/binary\"\n\t\"fmt\"\n\t\"unsafe\"\n\n\t\"example.com/m/a\"\n)\n\n" +
+		"var _, _, _ = bytes.NewReader, binary.Size, fmt.Print\n\nvar _ unsafe.Pointer\n\n"
 	const api = `package a
 
 import "sync"
@@ -119,12 +119,12 @@ var _ sync.Mutex
 
 // T is a struct.
 type T struct {
-	N int32
 	n int32
+	N int32
 }
 
 // U has the same fields.
-type U struct{ N, n int32 }
+type U struct{ n, N int32 }
 
 // New makes one.
 func New() *T { return &T{n: 1} }
@@ -134,6 +134,9 @@ func (t *T) Next() *T { t.n++; return t }
 
 // Outer has a value of it.
 type Outer struct{ Inner T }
+
+// Embeds promotes its fields.
+type Embeds struct{ T }
 `
 	const lock, text, slice, long = "n int32\n\tmu sync.Mutex", "n int32\n\ts string", "n int32\n\tb []byte", "n int32\n\tl int"
 	tests := []struct {
@@ -149,6 +152,8 @@ type Outer struct{ Inner T }
 		{"printed pointer", "// F is.\nfunc F() { fmt.Printf(\"%d\\n\", a.New()) }\n", text, []string{"printf", "wrong type"}},
 		{"pointer in a variable of an interface type", "// F is.\nfunc F(t *a.T) {\n\tvar v any = t\n\t_ = binary.Write(&bytes.Buffer{}, binary.LittleEndian, v)\n}\n", long, []string{"SA1003"}},
 		{"converted pointer", "// F is.\nfunc F(t *a.T) *a.U { return (*a.U)(t) }\n", long, []string{"typecheck", "cannot convert"}},
+		{"offset behind a pointer", "// F is.\nfunc F(t *a.T) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
+		{"offset of a promoted field", "// F is.\nfunc F(t *a.Embeds) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
 		{"comparison", "// F is.\nfunc F(t, u *a.T) bool { return *t == *u }\n", slice, []string{"typecheck", "cannot be compared"}},
 	}
 	for _, tt := range tests {

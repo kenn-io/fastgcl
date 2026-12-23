@@ -590,6 +590,8 @@ func (n *node) findUses(identifiers []string) []use {
 		}
 	}
 	for _, sel := range info.Selections {
+		// For unsafe.Offsetof(p.f), the receiver is the struct, not the pointer.
+		// So all fields count, and the offset depends on them.
 		w.walk(sel.Recv(), direct)
 		object(sel.Obj(), direct)
 	}
