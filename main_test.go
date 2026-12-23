@@ -626,3 +626,25 @@ func TestFormatStopsAtTheFirstBadFile(t *testing.T) {
 		assert.Equal(t, before, string(after), name)
 	}
 }
+
+// ext is another module that imports this one. A type of a is part of a type
+// of ext, and c and d use only ext.
+func TestOtherModuleThatImportsTheMainModule(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{
+		"go.mod":     "module example.com/m\n\ngo 1.27\n\nrequire example.com/ext v1.0.0\n\nreplace example.com/ext => ./ext\n",
+		"ext/go.mod": "module example.com/ext\n\ngo 1.27\n\nrequire example.com/m v0.0.0\n",
+		"ext/ext.go": "// Package ext wraps a.\npackage ext\n\nimport \"example.com/m/a\"\n\n// E has a value of a.\ntype E struct{ V a.T }\n",
+		"a/a.go":     "// Package a is the bottom.\npackage a\n\n// T is a value.\ntype T struct{ N int }\n",
+		"c/c.go":     "// Package c needs a type that can be compared.\npackage c\n\nimport \"example.com/ext\"\n\n// Seen is a set.\nvar Seen = map[ext.E]bool{}\n",
+		"d/d.go":     "// Package d uses a field of an embedded type.\npackage d\n\nimport \"example.com/ext\"\n\ntype wrapper struct{ ext.E }\n\n// N returns the number.\nfunc N() int { return wrapper{}.V.N }\n",
+	}
+	m := newModule(t, files)
+	require.Empty(t, m.lint().findings)
+
+	m.write(edited(files, "a/a.go", "N int", "N int; S []int"))
+	m.lint().requireFinding(t, "c.go", "typecheck", "map key")
+
+	m.write(edited(files, "a/a.go", "N int", "M int"))
+	m.lint().requireFinding(t, "d.go", "typecheck")
+}

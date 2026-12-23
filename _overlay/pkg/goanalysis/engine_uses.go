@@ -38,7 +38,7 @@ import (
 //   - occurs in a string literal of a linter.
 //
 // Linters look up declarations of well-known packages by name. Packages outside
-// the main module are therefore covered as a whole.
+// the main module are therefore covered as a whole, with all that they import.
 
 // decl holds the digests of a package-level declaration.
 type decl struct {
@@ -603,6 +603,15 @@ func (n *node) declarations() *declarations {
 // outside covers what a package observes of its imports apart from single
 // declarations of the main module.
 func (n *node) outside() cache.Digest {
+	// Another module can import the main module. findUses does not look into
+	// its types, so what they consist of counts as a whole too.
+	behind := make(bitset, len(n.closure))
+	n.closure.each(func(i int) {
+		if d := n.e.nodes[i]; !d.inMainModule() {
+			behind.union(d.closure)
+		}
+	})
+
 	var b bytes.Buffer
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
@@ -611,6 +620,9 @@ func (n *node) outside() cache.Digest {
 			return
 		}
 		fmt.Fprintf(&b, "%s %x\n", d.pkg.PkgPath, d.summary.Package)
+		if behind.has(i) {
+			fmt.Fprintf(&b, "whole %x\n", d.output)
+		}
 		for _, a := range listsPackages {
 			if d.summary.Facts[a] != nil {
 				fmt.Fprintf(&b, "%s %x\n", a, d.output)
