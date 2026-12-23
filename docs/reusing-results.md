@@ -37,11 +37,16 @@ importers. A method counts if its name
 - occurs as an identifier in the package,
 - is a method name of an interface that the package can see, because the method
   can decide whether a type implements that interface, or
-- occurs in a string literal in the source of a linter.
+- occurs in a string literal in the source of a linter, or
+- is `Get` and an identifier in the package, because `protogetter` looks for the
+  getter of a field.
 
-The last rule exists because linters look up methods by name. As a result,
+The third rule exists because linters look up methods by name. As a result,
 adding a method with a common name such as `Format` lints all importers that
 reach the type, while `Frobnicate` lints none.
+
+Two properties of a type count without any name, because `unused` asks for them:
+whether it has exported methods, and how many methods an empty struct has.
 
 ### What counts as a whole
 
@@ -52,8 +57,13 @@ For these, any change to the output counts:
 - packages of the main module that such an outside package imports
 - packages that declare a sum type, if `gochecksumtype` is enabled
 - packages with facts from `interfacecheck`, an analyzer of the kit plugin
+- packages with a `bodyclose:handled` or `exhaustruct:` comment, which these
+  linters read in the source of an import
+- everything that an external test package with examples imports, because vet
+  looks up what the name of an example refers to
 
-For a package that declares a sum type, even a change to a function body counts.
+For a package that declares a sum type or has such a comment, even a change to a
+function body counts.
 
 ## The assumption behind it
 
@@ -64,6 +74,8 @@ analyzer that lists all declarations of an import breaks the assumption.
   [plugins.go](../_overlay/pkg/goanalysis/plugins.go) does not list, step 2 is
   off for the whole run. This is why NilAway belongs in a configuration of its
   own.
+- **Your own rules for gocritic** (`ruleguard`) can ask for anything, so rule files
+  turn step 2 off too.
 - **Linters that come with golangci-lint are trusted**, new ones included.
   Nothing in the build notices a new linter that looks further. Someone has to
   check, as [Moving to a new golangci-lint release](upgrading.md) describes.
@@ -98,6 +110,12 @@ Each of these hid a finding or a type error, or could have. All have a test now.
 - An unchecked plugin registered an analyzer from one of its dependencies, and
   the engine trusted it.
 - A variant of a sum type was private to its package.
+- A linter read comments of an import, or looked up a name that the importer does
+  not contain. The comments were in no key at all.
+- A file of a dependency could not be read. The dependency then had no output, and
+  its importers did not notice later changes.
+- A file name with a line break read like the key of other files.
+- A module version was published again with other content.
 
 When you find another one, write the test first. It should fail because a cached
 run and an empty-cache run differ, or because a finding that golangci-lint

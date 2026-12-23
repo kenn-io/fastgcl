@@ -207,6 +207,17 @@ var edits = map[string][]edit{
 		{"pkg/goformat/runner.go", "	return c.exitCode\n", "	return int(c.exitCode.Load())\n"},
 		{"pkg/goformat/runner.go", "	\"strings\"\n\n	\"github.com/alecthomas", "	\"strings\"\n	\"sync/atomic\"\n\n	\"github.com/alecthomas"},
 		{
+			// The platforms command runs several processes with the same outputs.
+			"pkg/printers/printer.go",
+			"	f, err := os.OpenFile(cfg.Path, ",
+			"	f, err := os.OpenFile(reportPath(cfg.Path), ",
+		},
+		{
+			"pkg/golinters/gocritic/gocritic.go",
+			"	w.settingsWrapper = settingsWrapper\n",
+			"	w.settingsWrapper = settingsWrapper\n\n	if hasRuleFiles(settings) {\n		goanalysis.UseCustomRules()\n	}\n",
+		},
+		{
 			"pkg/golinters/revive/revive.go",
 			"		WithContextSetter(func(lintCtx *linter.Context) {\n",
 			"		WithContextSetter(func(lintCtx *linter.Context) {\n			lint.NewImporter = goanalysis.StdImporter\n\n",

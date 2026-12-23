@@ -81,6 +81,7 @@ func (n *node) analyze(factsDone func()) {
 	}
 	if n.e.loadMode >= LoadModeTypesInfo {
 		n.identifiers, n.interfaceNames = n.scanSource()
+		n.directives = n.hasDirectives()
 	}
 
 	actions := map[*analysis.Analyzer]*action{}

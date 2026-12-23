@@ -14,7 +14,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -108,6 +107,9 @@ func readConfig(path string) (*config, error) {
 	for i, p := range cfg.Plugins {
 		if p.Module == "" || (p.Version == "") == (p.Path == "") {
 			return nil, fmt.Errorf("%s: plugin %d needs a module and either a version or a path", path, i+1)
+		}
+		if p.Path != "" && edits[p.Module] != nil && !optional[p.Module] {
+			return nil, fmt.Errorf("%s: plugin %s has a local path, but fastgcl changes that module and uses the published version", path, p.Module)
 		}
 		if p.Path != "" {
 			if cfg.Plugins[i].Path, err = filepath.Abs(p.Path); err != nil {
@@ -233,9 +235,17 @@ var errNoMatch = errors.New("cannot patch")
 
 // unpack copies a module into dir and applies its edits.
 func (b *builder) unpack(ctx context.Context, module, version, dir string) error {
-	cmd := exec.CommandContext(ctx, "go", "mod", "download", "-json", module+"@"+version)
-	cmd.Dir = b.work
-	out, err := output(cmd)
+	args := []string{"mod", "download", "-json", module + "@" + version}
+	var out string
+	var err error
+	if module == golangciModule {
+		cmd := exec.CommandContext(ctx, "go", args...)
+		cmd.Dir = b.work
+		out, err = output(cmd)
+	} else {
+		// Inside the module, go.sum verifies the download.
+		out, err = b.goOutput(ctx, args...)
+	}
 	if err != nil {
 		return err
 	}
@@ -310,7 +320,7 @@ func (b *builder) addPlugins(ctx context.Context) error {
 }
 
 func (b *builder) compile(ctx context.Context) error {
-	version, err := b.version()
+	version, err := b.version(ctx)
 	if err != nil {
 		return err
 	}
@@ -330,58 +340,22 @@ func (b *builder) compile(ctx context.Context) error {
 	return err
 }
 
-// version names the build. golangci-lint salts its cache with the version, so
-// it covers everything that can change a finding.
-func (b *builder) version() (string, error) {
-	h := sha256.New()
-	err := fs.WalkDir(overlay, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		return hashFile(h, overlay, path, path)
-	})
+// version names the build. golangci-lint salts its cache with the version, so it
+// covers everything that can change a finding: the go command's IDs of all
+// packages in the binary, which are hashes of what the compiler made of them.
+func (b *builder) version(ctx context.Context) (string, error) {
+	ids, err := b.goOutput(ctx, "list", "-deps", "-export", "-trimpath", "-f", "{{.ImportPath}} {{.BuildID}}", "./cmd/golangci-lint")
 	if err != nil {
 		return "", err
 	}
-	for _, module := range slices.Sorted(maps.Keys(edits)) {
-		fmt.Fprintf(h, "%s %q\n", module, edits[module])
-	}
-	for _, p := range b.cfg.Plugins {
-		fmt.Fprintf(h, "plugin %s@%s\n", p.Module, p.Version)
-		if p.Path == "" {
-			continue
-		}
-		err := fs.WalkDir(os.DirFS(p.Path), ".", func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() && path != "." && strings.HasPrefix(d.Name(), ".") {
-				return fs.SkipDir
-			}
-			if d.IsDir() || filepath.Ext(path) != ".go" && d.Name() != "go.mod" {
-				return nil
-			}
-			return hashFile(h, os.DirFS(p.Path), path, p.Module+"/"+path)
-		})
-		if err != nil {
-			return "", err
-		}
-	}
-	// go.sum covers the dependency versions that the plugins selected.
-	if err := hashFile(h, os.DirFS(b.main), "go.sum", "go.sum"); err != nil {
-		return "", err
+	h := sha256.New()
+	for line := range strings.Lines(ids) {
+		// An ID also names the inputs of the package. Leave them out, because
+		// those of the main package include the name of the work directory.
+		pkg, id, _ := strings.Cut(strings.TrimSpace(line), " ")
+		fmt.Fprintf(h, "%s %s\n", pkg, id[strings.LastIndexByte(id, '/')+1:])
 	}
 	return golangciVersion + "-custom-gcl-fast-" + hex.EncodeToString(h.Sum(nil))[:16], nil
-}
-
-func hashFile(w io.Writer, fsys fs.FS, path, name string) error {
-	data, err := fs.ReadFile(fsys, path)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(w, "%s %d\n", name, len(data))
-	_, err = w.Write(data)
-	return err
 }
 
 func (b *builder) goOutput(ctx context.Context, args ...string) (string, error) {
