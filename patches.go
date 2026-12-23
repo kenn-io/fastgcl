@@ -23,9 +23,8 @@ type edit struct {
 	file, old, new string
 }
 
-// optional names the modules that only some builds contain, in a version that
-// the user picks. Their edits only save time, so a version that they do not fit
-// is used as it is.
+// optional names plugins whose edits only save time. The user picks the version,
+// so one that the edits do not fit is used as it is.
 var optional = map[string]bool{nilawayModule: true}
 
 const nilawayModule = "go.uber.org/nilaway"

@@ -149,14 +149,8 @@ func (b *builder) build(ctx context.Context) error {
 		if module == golangciModule {
 			continue
 		}
-		if optional[module] {
-			mods, err := b.goOutput(ctx, "list", "-m", "-f", "{{if not .Replace}}{{.Path}}{{end}}", "all")
-			if err != nil {
-				return err
-			}
-			if !slices.Contains(strings.Fields(mods), module) {
-				continue
-			}
+		if optional[module] && !b.downloads(module) {
+			continue
 		}
 		version, err := b.goOutput(ctx, "list", "-m", "-f", "{{.Version}}", module)
 		if err != nil {
@@ -185,6 +179,17 @@ func (b *builder) build(ctx context.Context) error {
 		return err
 	}
 	return b.compile(ctx)
+}
+
+// downloads reports whether the configuration names the module as a plugin with
+// a version. A module can also be there because another one mentions it.
+func (b *builder) downloads(module string) bool {
+	for _, p := range b.cfg.Plugins {
+		if p.Module == module && p.Version != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // minTools is the oldest golang.org/x/tools that can store the types of a
