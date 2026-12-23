@@ -155,6 +155,9 @@ import "fmt"
 // T is a value.
 type T struct{ N int }
 
+// Existing is there from the start.
+func (T) Existing() {}
+
 // Do does it.
 func Do() {}
 

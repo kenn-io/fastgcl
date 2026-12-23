@@ -182,6 +182,7 @@ func (n *node) summarize(sum *summary) error {
 		}
 	}
 	sum.Interfaces = n.interfaceNames
+	sum.Directives = n.directives
 	var err error
 	if n.e.records && n.inMainModule() {
 		if sum.Decls, err = n.describe(enc, true); err != nil {
@@ -244,6 +245,9 @@ func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[strin
 		return nil, err
 	}
 	parts["api"] = api.digest(names)
+	if n.directives {
+		parts["source"] = n.own
+	}
 	for _, a := range n.factAnalyzers() {
 		h, err := cache.NewDigest("facts")
 		if err != nil {

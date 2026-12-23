@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+
+	"github.com/golangci/golangci-lint/v2/pkg/lint"
 )
 
 // tuneGC trades memory for time: a lint run allocates heavily and exits soon.
@@ -20,7 +22,7 @@ func tuneGC() {
 	if mem == 0 {
 		return
 	}
-	procs, _ := strconv.ParseInt(os.Getenv(envProcs), 10, 64)
+	procs, _ := strconv.ParseInt(os.Getenv(lint.EnvProcs), 10, 64)
 	debug.SetGCPercent(400)
 	debug.SetMemoryLimit(mem / 2 / max(procs, 1))
 }

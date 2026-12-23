@@ -1,12 +1,16 @@
 package goanalysis
 
 import (
+	"crypto/rand"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"maps"
 	"math/bits"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -64,6 +68,8 @@ type engine struct {
 
 	records bool // results can be reused by what they depend on, see engine_uses.go
 
+	moduleSums map[string]string // from go.sum, by path and version
+
 	cpu     chan struct{} // bounds running analyzers, parsers and type checkers
 	pkgSlot chan struct{} // bounds packages held in memory
 
@@ -101,12 +107,13 @@ type node struct {
 	output   cache.Digest
 	summary  summary
 
-	incomplete    bool // the summary could not be computed
+	incomplete    bool // the summary could not be computed, or the package has an error
 	interfaceOnce sync.Once
 	interfaces    map[string]bool
 
 	identifiers    []string // of an analyzed package, like the fields below
 	interfaceNames []string
+	directives     bool // see summary.Directives
 	usesKnown      bool
 	uses           []use
 	usesOutside    cache.Digest
@@ -168,6 +175,10 @@ type summary struct {
 	Decls      *declarations // only for the main module
 	Package    cache.Digest  // see declarations.Package
 	Interfaces []string      // method names of the package's interfaces
+
+	// Directives is set if linters of importers read comments of the package.
+	// Its output then covers its source.
+	Directives bool
 }
 
 func newEngine(log logutils.Log, pkgCache *cache.Cache, loadMode LoadMode, sw *timeutils.Stopwatch,
@@ -285,13 +296,18 @@ func (e *engine) buildGraph(pkgs, check []*packages.Package) {
 		}
 	}
 
-	std := map[string]*node{}
+	// Without types nothing is loaded that StdImporter could find.
+	var std map[string]*node
+	if e.loadMode >= LoadModeTypesInfo {
+		std = map[string]*node{}
+	}
 	for _, n := range order {
-		if n.pkg.Module == nil && n.pkg.ID == n.pkg.PkgPath {
+		if std != nil && n.pkg.Module == nil && n.pkg.ID == n.pkg.PkgPath {
 			std[n.pkg.PkgPath] = n
 		}
 	}
 	stdPackages.Store(&std)
+	e.moduleSums = readModuleSums(order)
 
 	e.nodes = slices.SortedFunc(slices.Values(order), func(a, b *node) int { return strings.Compare(a.pkg.ID, b.pkg.ID) })
 	for i, n := range e.nodes {
@@ -326,6 +342,12 @@ func (n *node) process() {
 	publish := func() {
 		if !published {
 			published = true
+			if n.err != nil {
+				// Nobody knows what importers would observe, so they must not
+				// store or reuse anything.
+				n.incomplete = true
+				n.output = uniqueDigest()
+			}
 			n.stats.ready = time.Now()
 			close(n.digested)
 		}
@@ -497,22 +519,33 @@ func (n *node) computeKey() error {
 	if m := pkg.Module; m != nil {
 		fmt.Fprintf(h, "module %s %s go%s\n", m.Path, m.Version, m.GoVersion)
 	}
-	for _, f := range slices.Concat(pkg.CompiledGoFiles, pkg.OtherFiles, pkg.IgnoredFiles) {
-		if id, ok := immutableFile(pkg.Module, f); ok {
-			fmt.Fprintf(h, "file %s\n", id)
-			continue
-		}
-		sum, err := n.e.cache.FileDigest(f)
-		if err != nil {
-			return fmt.Errorf("hash %s: %w", f, err)
-		}
-		name := filepath.Base(f)
-		if m := pkg.Module; m != nil && m.Dir != "" {
-			if rel, err := filepath.Rel(m.Dir, f); err == nil && filepath.IsLocal(rel) {
-				name = filepath.ToSlash(rel)
+	for _, list := range []struct {
+		kind  string
+		files []string
+	}{{"compiled", pkg.CompiledGoFiles}, {"other", pkg.OtherFiles}, {"ignored", pkg.IgnoredFiles}} {
+		for _, f := range list.files {
+			// File names are quoted, because they can contain anything.
+			if id, ok := immutableFile(pkg.Module, f); ok {
+				fmt.Fprintf(h, "%s %q %s\n", list.kind, id, n.e.moduleSums[pkg.Module.Path+" "+pkg.Module.Version])
+				continue
 			}
+			name := filepath.Base(f)
+			if m := pkg.Module; m != nil && m.Dir != "" {
+				if rel, err := filepath.Rel(m.Dir, f); err == nil && filepath.IsLocal(rel) {
+					name = filepath.ToSlash(rel)
+				}
+			}
+			sum, err := n.e.cache.FileDigest(f)
+			if errors.Is(err, fs.ErrNotExist) && list.kind != "compiled" {
+				// A dangling symbolic link. The go command lists it.
+				fmt.Fprintf(h, "%s %q missing\n", list.kind, name)
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("hash %s: %w", f, err)
+			}
+			fmt.Fprintf(h, "%s %q %x\n", list.kind, name, sum)
 		}
-		fmt.Fprintf(h, "file %s %x\n", name, sum)
 	}
 	for _, path := range slices.Sorted(maps.Keys(pkg.Imports)) {
 		fmt.Fprintf(h, "import %s %s\n", path, pkg.Imports[path].ID)
@@ -530,6 +563,35 @@ func (n *node) computeKey() error {
 	})
 	n.key = h.Sum()
 	return nil
+}
+
+// readModuleSums returns the checksums that the main modules record. A version
+// that was published twice has two.
+func readModuleSums(nodes []*node) map[string]string {
+	sums := map[string]string{}
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		if !n.inMainModule() || seen[n.pkg.Module.GoMod] {
+			continue
+		}
+		seen[n.pkg.Module.GoMod] = true
+		data, err := os.ReadFile(strings.TrimSuffix(n.pkg.Module.GoMod, ".mod") + ".sum")
+		if err != nil {
+			continue // a module without dependencies has none
+		}
+		for line := range strings.Lines(string(data)) {
+			if f := strings.Fields(line); len(f) == 3 && !strings.HasSuffix(f[1], "/go.mod") {
+				sums[f[0]+" "+f[1]] = f[2]
+			}
+		}
+	}
+	return sums
+}
+
+func uniqueDigest() cache.Digest {
+	var b [32]byte
+	_, _ = rand.Read(b[:]) // never fails
+	return digestOf("unique", b[:])
 }
 
 // immutableFile identifies a file of a downloaded module by module version.

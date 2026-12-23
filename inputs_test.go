@@ -1,0 +1,357 @@
+package main
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Tests that a cached run notices everything that a linter can observe, and that
+// platforms and the builder leave nothing out.
+
+func enable(linters string) string {
+	return "version: \"2\"\nlinters:\n  default: none\n  enable: [" + linters + "]\n"
+}
+
+// Each edit is to an imported package. It changes a finding in the importer,
+// which does not mention what changed.
+func TestLintersThatLookBeyondTheImporter(t *testing.T) {
+	tests := []struct {
+		name, linter  string
+		files         map[string]string
+		file          string
+		old, new      string
+		before, after string // text of the finding in the importer, if any
+	}{
+		{
+			name: "comment at a function", linter: "bodyclose",
+			files: map[string]string{
+				"a/a.go": "package a\n\nimport \"net/http\"\n\n// Get gets.\n//\n//bodyclose:handled\nfunc Get() (*http.Response, error) { return http.Get(\"http://localhost\") }\n",
+				"b/b.go": "package b\n\nimport (\n\t\"net/http\"\n\n\t\"example.com/m/a\"\n)\n\n// C is a client.\nvar C http.Client\n\n// Use uses it.\nfunc Use() {\n\tr, err := a.Get()\n\tif err != nil {\n\t\treturn\n\t}\n\t_ = r.StatusCode\n}\n",
+			},
+			file: "a/a.go", old: "//bodyclose:handled", new: "// other text", after: "response body must be closed",
+		},
+		{
+			name: "comment at a field", linter: "exhaustruct_v5",
+			files: map[string]string{
+				"a/a.go": "package a\n\n// T is T.\ntype T struct {\n\tAddr string\n\t//exhaustruct:optional\n\tVerify bool\n}\n",
+				"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\n// New makes one.\nfunc New() a.T { return a.T{Addr: \"x\"} }\n",
+			},
+			file: "a/a.go", old: "//exhaustruct:optional", new: "// other text", after: "missing field",
+		},
+		{
+			name: "getter of a field", linter: "protogetter",
+			files: map[string]string{
+				"a/a.go": "package a\n\n// M is a message.\ntype M struct{ Name string }\n\n// ProtoReflect marks it.\nfunc (*M) ProtoReflect() {}\n\n// ProtoMessage marks it.\nfunc (*M) ProtoMessage() {}\n",
+				"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\n// Use uses it.\nfunc Use(m *a.M) string { return m.Name }\n",
+			},
+			file: "a/a.go", old: "// ProtoReflect marks it.", new: "// GetName gets.\nfunc (m *M) GetName() string { return m.Name }\n\n// ProtoReflect marks it.", after: "GetName",
+		},
+		{
+			name: "number of methods", linter: "unused",
+			files: map[string]string{
+				"a/a.go": "package a\n\n// NoCopy is.\ntype NoCopy struct{}\n\n// Lock locks.\nfunc (*NoCopy) Lock() {}\n",
+				"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\n// S is.\ntype S struct {\n\tnc a.NoCopy\n\tN  int\n}\n",
+			},
+			file: "a/a.go", old: "// Lock locks.", new: "// Frobnicate it.\nfunc (*NoCopy) Frobnicate() {}\n\n// Lock locks.", after: "field nc is unused",
+		},
+		{
+			name: "first exported method", linter: "unused",
+			files: map[string]string{
+				"a/a.go": "package a\n\n// T is.\ntype T struct{ _ int }\n",
+				"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\ntype t = a.T\n\ntype s struct{ t }\n\n// F is.\nfunc F() any { return new(s) }\n",
+			},
+			file: "a/a.go", old: "// T is.", new: "// Frobnicate it.\nfunc (T) Frobnicate() {}\n\n// T is.", before: "field t is unused",
+		},
+		{
+			name: "function that an example names", linter: "govet",
+			files: map[string]string{
+				"a/a.go":      "package a\n\n// New is.\nfunc New() {}\n\n// Old is.\nfunc Old() {}\n",
+				"a/x_test.go": "package a_test\n\nimport \"example.com/m/a\"\n\nfunc ExampleOld() {\n\ta.New()\n\t// Output:\n}\n",
+			},
+			file: "a/a.go", old: "\n// Old is.\nfunc Old() {}\n", new: "", after: "refers to unknown identifier: Old",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := newModule(t, map[string]string{".golangci.yml": enable(tt.linter)})
+			m.write(tt.files)
+			check := func(text string) {
+				t.Helper()
+				if r := m.lint(); text != "" {
+					r.requireFinding(t, tt.linter, text)
+				} else {
+					assert.Empty(t, r.findings)
+				}
+			}
+			check(tt.before)
+			m.write(edited(tt.files, tt.file, tt.old, tt.new))
+			check(tt.after)
+		})
+	}
+}
+
+func TestRuleFilesCanAskForAnyMethod(t *testing.T) {
+	t.Parallel()
+	const api = "package a\n\n// T is.\ntype T struct{ N int }\n\n// Reset does nothing.\nfunc (T) Reset() {}\n"
+	m := newModule(t, map[string]string{
+		".golangci.yml": enable("gocritic") + "  settings:\n    gocritic:\n      disable-all: true\n      enabled-checks: [ruleguard]\n" +
+			"      settings: {ruleguard: {rules: \"${config-path}/rules.go\", failOn: all}}\n",
+		"rules.go": "//go:build ruleguard\n\npackage gorules\n\nimport \"github.com/quasilyte/go-ruleguard/dsl\"\n\n" +
+			"func named(m dsl.Matcher) {\n\tm.Match(\"use($x)\").Report(\"use of $x\")\n}\n",
+		"go.mod": "module example.com/m\n\ngo 1.27\n\nrequire github.com/quasilyte/go-ruleguard/dsl v0.3.23\n",
+		"go.sum": "github.com/quasilyte/go-ruleguard/dsl v0.3.23 h1:lxjt5B6ZCiBeeNO8/oQsegE6fLeCzuMRoVWSkXC4uvY=\ngithub.com/quasilyte/go-ruleguard/dsl v0.3.23/go.mod h1:KeCP03KrjuSO0H1kTuZQCWlQPulDV6YMIXmpQss17rU=\n",
+		"a/a.go": api,
+		"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\nfunc use(v any) { _ = v }\n\n// F is.\nfunc F() { use(a.T{}) }\n",
+	})
+	m.lint()
+	m.write(map[string]string{"a/a.go": api + "\n// Frobnicate it.\nfunc (T) Frobnicate() {}\n"})
+	assert.Contains(t, m.lint().analyzed, "example.com/m/b")
+}
+
+// The go command lists a dangling symbolic link among the ignored files.
+func TestDanglingLinkInDependency(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links need a privilege")
+	}
+	t.Parallel()
+	files := map[string]string{
+		".golangci.yml": enable("errcheck"),
+		"go.mod":        "module example.com/m\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n\nreplace example.com/dep => ./dep\n",
+		"dep/go.mod":    "module example.com/dep\n\ngo 1.27\n",
+		"dep/dep.go":    "package dep\n\n// Do does it.\nfunc Do() {}\n",
+		"b/b.go":        "package b\n\nimport \"example.com/dep\"\n\n// Use uses it.\nfunc Use() { dep.Do() }\n",
+	}
+	m := newModule(t, files)
+	require.NoError(t, os.Symlink("nowhere", filepath.Join(m.dir, "dep/dep_plan9.go")))
+	assert.Empty(t, m.lint().findings)
+	assert.Empty(t, m.lint().analyzed)
+	m.write(edited(files, "dep/dep.go", "func Do() {}", "func Do() error { return nil }"))
+	m.lint().requireFinding(t, "b.go", "errcheck")
+}
+
+// A file name must not read like the key of other files.
+func TestFileNameWithNewline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("not a valid file name")
+	}
+	t.Parallel()
+	const (
+		ignored = "//go:build ignore\n\npackage a\n"
+		finding = "package a\n\nimport \"os\"\n\n// F is.\nfunc F() { os.Remove(\"x\") }\n"
+	)
+	m := newModule(t, map[string]string{".golangci.yml": enable("errcheck"), "0.go": "package a\n\nimport _ \"os\"\n"})
+	fake := filepath.Join(m.dir, fmt.Sprintf("a.go %x\nfile b.go", sha256.Sum256([]byte(finding))))
+	require.NoError(t, os.WriteFile(fake, []byte(ignored), 0o644))
+	assert.Empty(t, m.lint().findings)
+	require.NoError(t, os.Remove(fake))
+	m.write(map[string]string{"a.go": finding, "b.go": ignored})
+	m.lint().requireFinding(t, "a.go", "errcheck")
+}
+
+// A tag can move. The new content then comes with a new go.sum.
+func TestRepublishedModuleVersion(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml": enable("errcheck"),
+		"go.mod":        "module example.com/m\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n",
+		"b/b.go":        "package b\n\nimport \"example.com/dep\"\n\n// Use uses it.\nfunc Use() { dep.Do() }\n",
+	})
+	publish := func(source string) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "example.com/dep/@v")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		const mod = "module example.com/dep\n\ngo 1.27\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "v1.0.0.info"), []byte(`{"Version":"v1.0.0"}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "v1.0.0.mod"), []byte(mod), 0o644))
+		f, err := os.Create(filepath.Join(dir, "v1.0.0.zip"))
+		require.NoError(t, err)
+		z := zip.NewWriter(f)
+		for name, content := range map[string]string{"go.mod": mod, "dep.go": source} {
+			w, err := z.Create("example.com/dep@v1.0.0/" + name)
+			require.NoError(t, err)
+			_, err = w.Write([]byte(content))
+			require.NoError(t, err)
+		}
+		require.NoError(t, z.Close())
+		require.NoError(t, f.Close())
+
+		m.env = []string{
+			"GOPROXY=file://" + filepath.ToSlash(root), "GONOSUMDB=*", "GONOPROXY=none", "GOPRIVATE=",
+			"GOMODCACHE=" + t.TempDir(), "GOFLAGS=-modcacherw",
+		}
+		if err := os.Remove(filepath.Join(m.dir, "go.sum")); err != nil {
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+		cmd := exec.CommandContext(t.Context(), "go", "mod", "tidy")
+		cmd.Dir = m.dir
+		cmd.Env = append(append(os.Environ(), "GOWORK=off"), m.env...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("file URLs differ")
+	}
+	publish("package dep\n\n// Do does it.\nfunc Do() {}\n")
+	assert.Empty(t, m.lint().findings)
+	publish("package dep\n\n// Do does it.\nfunc Do() error { return nil }\n")
+	m.lint().requireFinding(t, "b.go", "errcheck")
+}
+
+// Each type has two instances of the next one, so there are 2^40 of the last.
+func TestManyGenericInstances(t *testing.T) {
+	t.Parallel()
+	const depth = 40
+	var src strings.Builder
+	src.WriteString("package a\n\n// X is.\nvar X = 1\n")
+	for i := range depth {
+		fmt.Fprintf(&src, "\n// T%d is.\ntype T%d[P any] struct {\n\ta *T%d[*P]\n\tb *T%d[[]P]\n}\n", i, i, i+1, i+1)
+	}
+	fmt.Fprintf(&src, "\n// T%d is.\ntype T%d[P any] struct{ v P }\n", depth, depth)
+	m := newModule(t, map[string]string{
+		".golangci.yml": enable("errcheck"),
+		"a/a.go":        src.String(),
+		"b/b.go":        "package b\n\nimport \"example.com/m/a\"\n\n// V is.\nvar V = a.X\n",
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "run", "--allow-parallel-runners", "./...")
+	cmd.Dir = m.dir
+	cmd.Env = append(os.Environ(), "GOLANGCI_LINT_CACHE="+m.cache, "GOFLAGS=", "GOWORK=off", "GOMEMLIMIT=2GiB")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+}
+
+// revive asks for standard library types itself, also when no other linter needs
+// types.
+func TestTypedRulesOfReviveAlone(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml": enable("revive") + "  settings:\n    revive:\n      rules: [{name: time-equal}]\n",
+		"a/a.go":        "package a\n\nimport \"time\"\n\n// Same compares.\nfunc Same(a, b time.Time) bool { return a == b }\n",
+		"b/b.go":        "package b\n\nimport \"time\"\n\n// Same compares.\nfunc Same(a, b time.Time) bool { return a == b }\n",
+	})
+	r := m.lint()
+	r.requireFinding(t, "a.go", "time-equal")
+	r.requireFinding(t, "b.go", "time-equal")
+}
+
+func (m *module) platforms(args ...string) (string, int) {
+	m.t.Helper()
+	cmd := exec.CommandContext(m.t.Context(), binary, append([]string{"platforms", "--goos", "linux,windows", "--"}, append(args, "./...")...)...)
+	cmd.Dir = m.dir
+	cmd.Env = append(append(os.Environ(), "GOLANGCI_LINT_CACHE="+m.cache, "GOFLAGS=", "GOWORK=off"), m.env...)
+	out, err := cmd.CombinedOutput()
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return string(out), exit.ExitCode()
+	}
+	require.NoError(m.t, err, string(out))
+	return string(out), 0
+}
+
+func TestPlatformsLintImportersOfDifferentPackages(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml":  enable("errcheck"),
+		"p/p.go":         "// Package p varies.\npackage p\n",
+		"p/p_linux.go":   "package p\n\n// T is.\ntype T struct{}\n\n// Do does it.\nfunc (T) Do() {}\n",
+		"p/p_windows.go": "package p\n\n// T is.\ntype T struct{}\n\n// Do does it.\nfunc (T) Do() error { return nil }\n",
+		"q/q.go":         "// Package q imports p.\npackage q\n\nimport \"example.com/m/p\"\n\n// Get gets.\nfunc Get() p.T { return p.T{} }\n",
+		"r/r.go":         "// Package r imports q only.\npackage r\n\nimport \"example.com/m/q\"\n\n// Use uses it.\nfunc Use() { q.Get().Do() }\n",
+	})
+	for range 2 {
+		out, code := m.platforms()
+		assert.Equal(t, 1, code, out)
+		assert.Contains(t, out, "r.go:7")
+		assert.NotContains(t, out, "p_linux.go")
+	}
+}
+
+func TestPlatformsLintDirectoryNamedLikeATest(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml":          enable("errcheck"),
+		"conf.test/x.go":         "// Package conf varies.\npackage conf\n",
+		"conf.test/x_windows.go": "package conf\n\nimport \"os\"\n\n// F is.\nfunc F() { os.Remove(\"x\") }\n",
+	})
+	out, code := m.platforms()
+	assert.Equal(t, 1, code, out)
+	assert.Contains(t, out, "conf.test/x_windows.go:6")
+}
+
+func TestPlatformsWriteReportForEachSystem(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml": enable("errcheck") + "output: {formats: {text: {path: stdout}, tab: {path: out/report.txt}}}\n",
+		"a/a.go":        "package a\n\nimport \"os\"\n\n// F is.\nfunc F() { os.Remove(\"x\") }\n",
+	})
+	out, code := m.platforms("--output.json.path", filepath.Join(m.dir, "report.json"), "--output.html.path", os.DevNull)
+	assert.Equal(t, 1, code, out)
+	for name, finding := range map[string]bool{"report.linux.json": true, "report.windows.json": false, "out/report.linux.txt": true, "out/report.windows.txt": false} {
+		data, err := os.ReadFile(filepath.Join(m.dir, name))
+		require.NoError(t, err)
+		assert.Equal(t, finding, strings.Contains(string(data), "a.go"), name)
+	}
+	assert.NoFileExists(t, filepath.Join(m.dir, "report.json"))
+}
+
+// Only the platforms command can ask for less than a full run.
+func TestBaseSystemOfPlainRunIsIgnored(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml": enable("errcheck"),
+		"a/a.go":        "package a\n\nimport \"os\"\n\n// F is.\nfunc F() { os.Remove(\"x\") }\n",
+	})
+	m.env = []string{"GCL_BASE_GOOS=" + runtime.GOOS}
+	m.lint().requireFinding(t, "a.go", "errcheck")
+}
+
+func TestLocalCopyOfAPatchedLinterIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".custom-gcl.yml")
+	config := func(module string) error {
+		require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "version: %s\nplugins:\n  - module: %s\n    path: ./fork\n", golangciVersion, module), 0o644))
+		_, err := readConfig(path)
+		return err
+	}
+	require.ErrorContains(t, config(gosecModule), "has a local path")
+	require.NoError(t, config(nilawayModule), "its edits are optional")
+	require.NoError(t, config("example.com/linter"))
+}
+
+// golangci-lint salts its cache with the version, so everything that can change
+// a finding must change it.
+func TestVersionCoversPlugins(t *testing.T) {
+	main, local := t.TempDir(), t.TempDir()
+	write := func(dir, name, content string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644))
+	}
+	write(main, "go.sum", "")
+	write(local, "lint.go", "package lint\n")
+	write(local, "words.txt", "one\n")
+	version := func(change func(*builder)) string {
+		b := &builder{main: main, cfg: &config{Plugins: []plugin{{Module: "example.com/lint", Path: local}}}}
+		change(b)
+		v, err := b.version()
+		require.NoError(t, err)
+		return v
+	}
+	first := version(func(*builder) {})
+	assert.Equal(t, first, version(func(*builder) {}))
+	assert.NotEqual(t, first, version(func(b *builder) { b.cfg.Plugins[0].Import = "example.com/lint/other" }))
+	assert.NotEqual(t, first, version(func(b *builder) { b.patched = []string{nilawayModule + "@v1.0.0"} }))
+	write(local, "words.txt", "two\n")
+	assert.NotEqual(t, first, version(func(*builder) {}), "a file that the plugin can embed")
+}

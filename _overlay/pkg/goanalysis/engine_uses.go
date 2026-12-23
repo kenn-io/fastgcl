@@ -9,8 +9,10 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/types/objectpath"
@@ -34,6 +36,10 @@ import (
 //   - is a method name of an interface that the package can see, since it can
 //     decide whether the type implements the interface, or
 //   - occurs in a string literal of a linter.
+//
+// Some linters look further. A package counts as a whole for all importers if it
+// has comments that linters read there, and for its external tests if these have
+// examples, whose names refer to declarations.
 //
 // Linters look up declarations of well-known packages by name. Packages outside
 // the main module are therefore covered as a whole, with all that they import.
@@ -106,7 +112,33 @@ func (n *node) declaresSumType() bool {
 	return false
 }
 
+// linterDirectives are the comments that a linter reads in the source of an
+// import: bodyclose at the function it calls, and exhaustruct at a type or field.
+var linterDirectives = []string{"bodyclose:handled", "exhaustruct:"}
+
+func (n *node) hasDirectives() bool {
+	for _, file := range n.pkg.Syntax {
+		for _, group := range file.Comments {
+			for _, c := range group.List {
+				if slices.ContainsFunc(linterDirectives, func(d string) bool { return strings.Contains(c.Text, d) }) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+var customRules atomic.Bool
+
+// UseCustomRules says that the user has own rules for a linter. They can ask for
+// anything, such as whether a type has a certain method.
+func UseCustomRules() { customRules.Store(true) }
+
 func (e *engine) canUseRecords() bool {
+	if customRules.Load() {
+		return false
+	}
 	seen := map[*analysis.Analyzer]bool{}
 	var more func(a *analysis.Analyzer) bool
 	more = func(a *analysis.Analyzer) bool {
@@ -149,6 +181,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 			if !ok || obj.IsAlias() {
 				break
 			}
+			describeMethods(b, named)
 			methods[name] = map[string]*bytes.Buffer{}
 			for m := range named.Methods() {
 				mb := &bytes.Buffer{}
@@ -272,6 +305,20 @@ func describeType(b *bytes.Buffer, obj *types.TypeName) {
 	}
 }
 
+// describeMethods writes what linters ask about the methods of a type without
+// naming one. Both questions are from unused: whether a type has exported
+// methods, and whether an empty struct has only Lock and Unlock.
+func describeMethods(b *bytes.Buffer, t *types.Named) {
+	exported := false
+	for m := range t.Methods() {
+		exported = exported || m.Exported()
+	}
+	fmt.Fprintf(b, " exported methods %t", exported)
+	if s, ok := t.Underlying().(*types.Struct); ok && s.NumFields() == 0 {
+		fmt.Fprintf(b, " methods %d", t.NumMethods())
+	}
+}
+
 func digestOf(kind string, data []byte) cache.Digest {
 	h, err := cache.NewDigest(kind)
 	if err != nil {
@@ -329,8 +376,12 @@ func walkTypes(t types.Type, seen map[types.Type]bool, visit func(*types.TypeNam
 			walk(a)
 		}
 		if visit(t.Obj()) {
-			params(t.TypeParams())
-			walk(t.Rhs())
+			if o := t.Origin(); o != t {
+				walk(o)
+			} else {
+				params(t.TypeParams())
+				walk(t.Rhs())
+			}
 		}
 		walk(types.Unalias(t))
 	case *types.Named:
@@ -338,9 +389,14 @@ func walkTypes(t types.Type, seen map[types.Type]bool, visit func(*types.TypeNam
 			walk(a)
 		}
 		if visit(t.Obj()) {
-			params(t.TypeParams())
-			walk(t.Underlying())
-			walk(t.Origin())
+			// An instance consists of its origin and the type arguments. Its
+			// own fields can lead to exponentially many other instances.
+			if o := t.Origin(); o != t {
+				walk(o)
+			} else {
+				params(t.TypeParams())
+				walk(t.Underlying())
+			}
 		}
 	case *types.Pointer:
 		walk(t.Elem())
@@ -388,6 +444,10 @@ type visibleMethods struct {
 
 func (v *visibleMethods) has(name string) bool {
 	if v.own[name] || linterWords()[name] {
+		return true
+	}
+	// protogetter looks for the getter of each field that the package reads.
+	if field, ok := strings.CutPrefix(name, "Get"); ok && v.own[field] {
 		return true
 	}
 	return slices.ContainsFunc(v.interfaces, func(names map[string]bool) bool { return names[name] })
@@ -518,9 +578,17 @@ func (n *node) findUses(identifiers []string) []use {
 	for _, file := range n.pkg.Syntax {
 		for _, spec := range file.Imports {
 			if spec.Name != nil && spec.Name.Name == "." {
-				if imp := n.pkg.Imports[strings.Trim(spec.Path.Value, "`\"")]; imp != nil {
+				path, _ := strconv.Unquote(spec.Path.Value)
+				if imp := n.pkg.Imports[path]; imp != nil {
 					reached[[2]string{imp.PkgPath, ""}] = true
 				}
+			}
+		}
+	}
+	if n.hasExternalExamples() {
+		for _, d := range n.direct {
+			if d.inMainModule() {
+				reached[[2]string{d.pkg.PkgPath, ""}] = true
 			}
 		}
 	}
@@ -541,6 +609,22 @@ func (n *node) findUses(identifiers []string) []use {
 		return strings.Compare(a.Path+" "+a.Name, b.Path+" "+b.Name)
 	})
 	return uses
+}
+
+// hasExternalExamples reports whether the package is an external test with
+// examples. Vet looks up the declaration that the name of each one refers to.
+func (n *node) hasExternalExamples() bool {
+	if !strings.HasSuffix(n.pkg.Name, "_test") {
+		return false
+	}
+	for _, file := range n.pkg.Syntax {
+		for _, d := range file.Decls {
+			if f, ok := d.(*ast.FuncDecl); ok && f.Recv == nil && strings.HasPrefix(f.Name.Name, "Example") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // modulePackages returns the transitive imports in the main module by path.
@@ -611,7 +695,7 @@ func (n *node) outside() cache.Digest {
 			return
 		}
 		fmt.Fprintf(&b, "%s %x\n", d.pkg.PkgPath, d.summary.Package)
-		if behind.has(i) {
+		if behind.has(i) || d.summary.Directives {
 			fmt.Fprintf(&b, "whole %x\n", d.output)
 		}
 		for _, a := range listsPackages {

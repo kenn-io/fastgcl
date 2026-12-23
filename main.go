@@ -109,6 +109,9 @@ func readConfig(path string) (*config, error) {
 		if p.Module == "" || (p.Version == "") == (p.Path == "") {
 			return nil, fmt.Errorf("%s: plugin %d needs a module and either a version or a path", path, i+1)
 		}
+		if p.Path != "" && edits[p.Module] != nil && !optional[p.Module] {
+			return nil, fmt.Errorf("%s: plugin %s has a local path, but fastgcl changes that module and uses the published version", path, p.Module)
+		}
 		if p.Path != "" {
 			if cfg.Plugins[i].Path, err = filepath.Abs(p.Path); err != nil {
 				return nil, err
@@ -122,6 +125,8 @@ type builder struct {
 	work string
 	main string // the golangci-lint module
 	cfg  *config
+
+	patched []string // versions of the modules that got edits
 }
 
 func (b *builder) build(ctx context.Context) error {
@@ -168,6 +173,7 @@ func (b *builder) build(ctx context.Context) error {
 		if _, err := b.goOutput(ctx, "mod", "edit", "-replace", module+"="+dir); err != nil {
 			return err
 		}
+		b.patched = append(b.patched, module+"@"+version)
 	}
 	if _, err := b.goOutput(ctx, "mod", "edit", "-require", minTools); err != nil {
 		return err
@@ -233,9 +239,17 @@ var errNoMatch = errors.New("cannot patch")
 
 // unpack copies a module into dir and applies its edits.
 func (b *builder) unpack(ctx context.Context, module, version, dir string) error {
-	cmd := exec.CommandContext(ctx, "go", "mod", "download", "-json", module+"@"+version)
-	cmd.Dir = b.work
-	out, err := output(cmd)
+	args := []string{"mod", "download", "-json", module + "@" + version}
+	var out string
+	var err error
+	if module == golangciModule {
+		cmd := exec.CommandContext(ctx, "go", args...)
+		cmd.Dir = b.work
+		out, err = output(cmd)
+	} else {
+		// Inside the module, go.sum verifies the download.
+		out, err = b.goOutput(ctx, args...)
+	}
 	if err != nil {
 		return err
 	}
@@ -347,7 +361,7 @@ func (b *builder) version() (string, error) {
 		fmt.Fprintf(h, "%s %q\n", module, edits[module])
 	}
 	for _, p := range b.cfg.Plugins {
-		fmt.Fprintf(h, "plugin %s@%s\n", p.Module, p.Version)
+		fmt.Fprintf(h, "plugin %q %q\n", p.Module+"@"+p.Version, p.Import)
 		if p.Path == "" {
 			continue
 		}
@@ -355,10 +369,11 @@ func (b *builder) version() (string, error) {
 			if err != nil {
 				return err
 			}
-			if d.IsDir() && path != "." && strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() && d.Name() == ".git" {
 				return fs.SkipDir
 			}
-			if d.IsDir() || filepath.Ext(path) != ".go" && d.Name() != "go.mod" {
+			// All files count, since code can embed any of them.
+			if !d.Type().IsRegular() {
 				return nil
 			}
 			return hashFile(h, os.DirFS(p.Path), path, p.Module+"/"+path)
@@ -367,7 +382,10 @@ func (b *builder) version() (string, error) {
 			return "", err
 		}
 	}
-	// go.sum covers the dependency versions that the plugins selected.
+	for _, module := range b.patched {
+		fmt.Fprintf(h, "patched %s\n", module)
+	}
+	// go.sum covers the other dependency versions that the plugins selected.
 	if err := hashFile(h, os.DirFS(b.main), "go.sum", "go.sum"); err != nil {
 		return "", err
 	}
