@@ -404,37 +404,52 @@ func TestLocalCopyOfAPatchedLinterIsRefused(t *testing.T) {
 // golangci-lint salts its cache with the version, so everything that can change
 // a finding must change it.
 func TestVersionCoversPlugins(t *testing.T) {
-	main, local := t.TempDir(), t.TempDir()
+	t.Parallel()
+	plugin, elsewhere := t.TempDir(), t.TempDir()
 	write := func(dir, name, content string) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644))
 	}
-	write(main, "go.sum", "")
-	write(local, "lint.go", "package lint\n")
-	write(local, "words.txt", "one\n")
-	version := func(change func(*builder)) string {
-		b := &builder{main: main, cfg: &config{Plugins: []plugin{{Module: "example.com/lint", Path: local}}}}
-		change(b)
-		v, err := b.version()
+	write(plugin, "go.mod", "module example.com/lint\n\ngo 1.27\n")
+	write(plugin, "lint.go", "package lint\n\nimport _ \"embed\"\n\n//go:embed words.txt\nvar Words string\n")
+	write(plugin, "words.txt", "one\n")
+	write(plugin, "other/other.go", "package other\n")
+
+	// Each build has its own directory with the main module and the patched
+	// ones. Its name must not matter.
+	version := func(imported string) string {
+		work := t.TempDir()
+		b := &builder{main: filepath.Join(work, "main"), cfg: &config{}}
+		write(work, "dep/go.mod", "module example.com/dep\n\ngo 1.27\n")
+		write(work, "dep/dep.go", "package dep\n\nfunc Do() { panic(\"position\") }\n")
+		write(b.main, "go.mod", "module example.com/main\n\ngo 1.27\n\nrequire (\n\texample.com/dep v1.0.0\n\texample.com/lint v1.0.0\n)\n\n"+
+			"replace example.com/dep => "+filepath.ToSlash(filepath.Join(work, "dep"))+"\n\nreplace example.com/lint => "+filepath.ToSlash(plugin)+"\n")
+		write(b.main, "cmd/golangci-lint/main.go", "package main\n\nimport (\n\t\"example.com/dep\"\n\t_ \""+imported+"\"\n)\n\nfunc main() { dep.Do() }\n")
+		v, err := b.version(t.Context())
 		require.NoError(t, err)
 		return v
 	}
-	first := version(func(*builder) {})
-	assert.Equal(t, first, version(func(*builder) {}))
-	assert.NotEqual(t, first, version(func(b *builder) { b.cfg.Plugins[0].Import = "example.com/lint/other" }))
-	assert.NotEqual(t, first, version(func(b *builder) { b.patched = []string{nilawayModule + "@v1.0.0"} }))
-	write(local, "words.txt", "two\n")
-	second := version(func(*builder) {})
-	assert.NotEqual(t, first, second, "a file that the plugin can embed")
+	const lint = "example.com/lint"
+	seen := map[string]string{}
+	changes := func(what string) {
+		t.Helper()
+		v := version(lint)
+		assert.Empty(t, seen[v], what)
+		seen[v] = what
+	}
+	changes("the first build")
+	assert.NotEmpty(t, seen[version(lint)], "the same build again")
+	assert.Empty(t, seen[version(lint+"/other")], "another package of the plugin")
+	write(plugin, "words.txt", "two\n")
+	changes("an embedded file")
 
 	if runtime.GOOS == "windows" {
 		return // symbolic links need a privilege
 	}
-	target := t.TempDir()
-	write(target, "rules.go", "package lint\n")
-	require.NoError(t, os.Symlink(filepath.Join(target, "rules.go"), filepath.Join(local, "rules.go")))
-	require.NoError(t, os.Symlink("nowhere", filepath.Join(local, "broken.go")))
-	third := version(func(*builder) {})
-	assert.NotEqual(t, second, third)
-	write(target, "rules.go", "package lint\n\nvar Strict = true\n")
-	assert.NotEqual(t, third, version(func(*builder) {}), "the target of a link")
+	write(elsewhere, "rules/rules.go", "package rules\n\nvar Strict = false\n")
+	require.NoError(t, os.Symlink(filepath.Join(elsewhere, "rules"), filepath.Join(plugin, "rules")))
+	write(plugin, "lint.go", "package lint\n\nimport _ \"example.com/lint/rules\"\n")
+	changes("an import")
+	write(elsewhere, "rules/rules.go", "package rules\n\nvar Strict = true\n")
+	changes("a package behind a link")
 }

@@ -14,7 +14,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -125,8 +124,6 @@ type builder struct {
 	work string
 	main string // the golangci-lint module
 	cfg  *config
-
-	patched []string // versions of the modules that got edits
 }
 
 func (b *builder) build(ctx context.Context) error {
@@ -173,7 +170,6 @@ func (b *builder) build(ctx context.Context) error {
 		if _, err := b.goOutput(ctx, "mod", "edit", "-replace", module+"="+dir); err != nil {
 			return err
 		}
-		b.patched = append(b.patched, module+"@"+version)
 	}
 	if _, err := b.goOutput(ctx, "mod", "edit", "-require", minTools); err != nil {
 		return err
@@ -324,7 +320,7 @@ func (b *builder) addPlugins(ctx context.Context) error {
 }
 
 func (b *builder) compile(ctx context.Context) error {
-	version, err := b.version()
+	version, err := b.version(ctx)
 	if err != nil {
 		return err
 	}
@@ -344,63 +340,22 @@ func (b *builder) compile(ctx context.Context) error {
 	return err
 }
 
-// version names the build. golangci-lint salts its cache with the version, so
-// it covers everything that can change a finding.
-func (b *builder) version() (string, error) {
-	h := sha256.New()
-	err := fs.WalkDir(overlay, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		return hashFile(h, overlay, path, path)
-	})
+// version names the build. golangci-lint salts its cache with the version, so it
+// covers everything that can change a finding: the go command's IDs of all
+// packages in the binary, which are hashes of what the compiler made of them.
+func (b *builder) version(ctx context.Context) (string, error) {
+	ids, err := b.goOutput(ctx, "list", "-deps", "-export", "-trimpath", "-f", "{{.ImportPath}} {{.BuildID}}", "./cmd/golangci-lint")
 	if err != nil {
 		return "", err
 	}
-	for _, module := range slices.Sorted(maps.Keys(edits)) {
-		fmt.Fprintf(h, "%s %q\n", module, edits[module])
-	}
-	for _, p := range b.cfg.Plugins {
-		fmt.Fprintf(h, "plugin %q %q\n", p.Module+"@"+p.Version, p.Import)
-		if p.Path == "" {
-			continue
-		}
-		err := fs.WalkDir(os.DirFS(p.Path), ".", func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() && d.Name() == ".git" {
-				return fs.SkipDir
-			}
-			// All files count, since code can embed any of them. A link counts as
-			// the file it leads to.
-			if info, err := fs.Stat(os.DirFS(p.Path), path); err != nil || !info.Mode().IsRegular() {
-				return nil
-			}
-			return hashFile(h, os.DirFS(p.Path), path, p.Module+"/"+path)
-		})
-		if err != nil {
-			return "", err
-		}
-	}
-	for _, module := range b.patched {
-		fmt.Fprintf(h, "patched %s\n", module)
-	}
-	// go.sum covers the other dependency versions that the plugins selected.
-	if err := hashFile(h, os.DirFS(b.main), "go.sum", "go.sum"); err != nil {
-		return "", err
+	h := sha256.New()
+	for line := range strings.Lines(ids) {
+		// An ID also names the inputs of the package. Leave them out, because
+		// those of the main package include the name of the work directory.
+		pkg, id, _ := strings.Cut(strings.TrimSpace(line), " ")
+		fmt.Fprintf(h, "%s %s\n", pkg, id[strings.LastIndexByte(id, '/')+1:])
 	}
 	return golangciVersion + "-custom-gcl-fast-" + hex.EncodeToString(h.Sum(nil))[:16], nil
-}
-
-func hashFile(w io.Writer, fsys fs.FS, path, name string) error {
-	data, err := fs.ReadFile(fsys, path)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(w, "%s %d\n", name, len(data))
-	_, err = w.Write(data)
-	return err
 }
 
 func (b *builder) goOutput(ctx context.Context, args ...string) (string, error) {
