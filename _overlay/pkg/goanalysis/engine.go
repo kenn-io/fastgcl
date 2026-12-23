@@ -309,7 +309,7 @@ func (n *node) process() {
 	for _, d := range n.direct {
 		<-d.digested
 	}
-	if n.plain != nil {
+	if n.plain != nil && n.sameSrc {
 		<-n.plain.digested
 	}
 	n.trackWait("imports", waiting)

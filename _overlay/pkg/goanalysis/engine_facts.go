@@ -166,7 +166,15 @@ func (n *node) summarize(sum *summary) error {
 	}
 	sum.Base = sum.Output
 
-	if n.plain == nil || n.sameSrc || n.plain.err != nil {
+	if n.plain == nil || n.sameSrc {
+		return nil
+	}
+	// Both are analyzed at the same time, so the plain package may not be done.
+	// It needs a slot to finish. Give this one back meanwhile.
+	<-n.e.pkgSlot
+	<-n.plain.digested
+	n.e.pkgSlot <- struct{}{}
+	if n.plain.err != nil || n.plain.incomplete {
 		return nil
 	}
 	keep := make(map[string]bool, len(n.plain.summary.Names))

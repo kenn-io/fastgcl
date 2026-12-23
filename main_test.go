@@ -262,7 +262,10 @@ func TestVariantsForTestBinaries(t *testing.T) {
 	files["a/a_test.go"] = "package a\n\nimport \"testing\"\n\nfunc TestGet(t *testing.T) { Get() }\n"
 	files["a/x_test.go"] = external("b.Wrap()")
 	m := newModule(t, files)
+	one := newModule(t, files)
+	one.env = []string{"GOMAXPROCS=1"} // a package must not wait for one that cannot start
 	r := m.lint()
+	assert.Equal(t, r.findings, one.lint().findings)
 	assert.Contains(t, r.analyzed, "example.com/m/b")
 	assert.NotContains(t, r.analyzed, variant, "the test file adds nothing that b can see")
 
