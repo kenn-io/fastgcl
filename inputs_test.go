@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -162,8 +164,9 @@ type Outer struct{ Inner T }
 			} else {
 				assert.Empty(t, r.findings)
 			}
-			if strings.HasPrefix(tt.name, "pointer") && tt.finding == nil {
-				assert.NotContains(t, r.analyzed, "example.com/m/b")
+			if tt.finding == nil {
+				reused := !slices.Contains(r.analyzed, "example.com/m/b")
+				assert.Equal(t, strconv.IntSize == 64, reused, "private fields always count on systems with 32 bits")
 			}
 		})
 	}
