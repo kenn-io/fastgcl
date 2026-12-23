@@ -17,6 +17,9 @@ import (
 // Packages with the same files there are type checked but not linted.
 const EnvBaseGOOS = "GCL_BASE_GOOS"
 
+// WhileLoading is work to do while the go command lists the packages.
+var WhileLoading func()
+
 // trackLoad measures the go command and the decoding of its output.
 func trackLoad() func() { return goanalysis.TrackSpan("load packages") }
 
