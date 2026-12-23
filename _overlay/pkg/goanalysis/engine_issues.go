@@ -22,6 +22,7 @@ func (n *node) loadIssues() bool {
 }
 
 func (n *node) setCachedIssues(encoded []EncodingIssue) {
+	n.cachedIssues = encoded
 	for _, i := range encoded {
 		n.issues = append(n.issues, &result.Issue{
 			FromLinter:           i.FromLinter,
@@ -67,6 +68,7 @@ func (e *engine) saveIssues(issues []*result.Issue) {
 		if !n.initial || n.fromCache || n.err != nil {
 			continue
 		}
+		n.verifyIssues(perPkg[n.pkg])
 		if err := e.cache.PutGob(n.subkey("issues"), perPkg[n.pkg]); err != nil {
 			e.log.Infof("Failed to save issues of %s: %s", n.pkg.PkgPath, err)
 		}

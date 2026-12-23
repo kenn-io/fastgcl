@@ -648,3 +648,37 @@ func TestOtherModuleThatImportsTheMainModule(t *testing.T) {
 	m.write(edited(files, "a/a.go", "N int", "M int"))
 	m.lint().requireFinding(t, "d.go", "typecheck")
 }
+
+func TestVerifyFindsWrongCacheEntries(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	// golangci-lint does not cover the content of this file in its cache keys.
+	files["header.txt"] = "Package {{ANY}}"
+	files[".golangci.yml"] = `version: "2"
+linters:
+  default: none
+  enable: [govet, goheader]
+  settings:
+    goheader:
+      values: {regexp: {ANY: ".*"}}
+      template-path: header.txt
+`
+	m := newModule(t, files)
+	verify := func() (string, error) {
+		cmd := exec.CommandContext(t.Context(), binary, "run", "--allow-parallel-runners", "./...")
+		cmd.Dir = m.dir
+		cmd.Env = append(os.Environ(), "GOLANGCI_LINT_CACHE="+m.cache, "FASTGCL_VERIFY=1", "GOFLAGS=", "GOWORK=off")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	before := m.runWith(m.cache)
+	out, err := verify()
+	require.NoError(t, err, out)
+
+	m.write(map[string]string{"header.txt": "Something else"})
+	assert.Equal(t, before.findings, m.runWith(m.cache).findings, "the cache hides the change")
+	out, err = verify()
+	require.Error(t, err)
+	assert.Contains(t, out, "the cache would have hidden a/a.go")
+	assert.Contains(t, out, "goheader")
+}

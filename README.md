@@ -67,6 +67,14 @@ With two runs, `stats` shows why packages were analyzed again: which part of
 which import changed, its API or the facts of one analyzer, and how many
 packages that alone made stale. Without the variable nothing is recorded.
 
+## Checking the cache
+
+A cached result is wrong if a linter observed something that the cache key does
+not cover. Set `FASTGCL_VERIFY=1` to look for that. The run then analyzes every
+package of the main module, also those it could have reused, and fails with a
+list of differences. It takes about as long as a run without a cache. Use it for
+a share of CI runs, with the cache that other runs left.
+
 ## Known differences
 
 - Messages that name a position in *another* package can show an old line number

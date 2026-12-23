@@ -66,6 +66,9 @@ func runAnalyzers(cfg runAnalyzersConfig, lintCtx *linter.Context) ([]*result.Is
 
 	found := buildAllIssues()
 	e.saveIssues(found)
+	if err := e.verifyError(); err != nil {
+		return nil, err
+	}
 
 	return slices.Concat(e.cachedIssues(), errIssues, found), nil
 }

@@ -69,6 +69,9 @@ type engine struct {
 	passMu    sync.Mutex
 	passToPkg map[*analysis.Pass]*packages.Package
 
+	verifyMu   sync.Mutex
+	mismatches []string // see EnvVerify
+
 	statsMu      sync.Mutex
 	analyzerTime map[string]float64
 }
@@ -116,10 +119,13 @@ type node struct {
 
 	fromCache bool // issues come from the cache
 	issues    []*result.Issue
-	actions   map[*analysis.Analyzer]*action
-	err       error
 
-	stats nodeStats
+	cachedIssues []EncodingIssue // the source of issues
+	actions      map[*analysis.Analyzer]*action
+	err          error
+
+	expected expected
+	stats    nodeStats
 }
 
 type bitset []uint64
@@ -325,7 +331,11 @@ func (n *node) process() {
 
 	reused := false
 	n.track("compute key", func() {
-		if reused = n.reusePlain(); !reused {
+		if reused = n.reusePlain(); reused && n.verifies() {
+			n.expectSummary(n.summary)
+			reused, n.summary = false, summary{}
+		}
+		if !reused {
 			n.err = n.computeKey()
 		}
 	})
@@ -372,6 +382,16 @@ func (n *node) process() {
 			_ = n.e.cache.PutBlob(n.subkey("checked"), nil)
 		}
 	})
+	if n.verifies() {
+		if haveSummary {
+			n.expectSummary(sum)
+		}
+		if n.fromCache {
+			n.expectIssues(n.cachedIssues)
+			n.issues, n.cachedIssues = nil, nil
+		}
+		haveSummary, n.fromCache, checked = false, false, !n.checkOnly
+	}
 	if haveSummary {
 		n.summary = sum
 		n.output = sum.Output
@@ -397,6 +417,7 @@ func (n *node) process() {
 			n.saveSummary()
 			debugf("output %s key %x: %x", n.pkg.ID, n.key[:6], n.output[:6])
 		}
+		n.verifyOutput()
 		if n.err == nil && n.checkOnly {
 			_ = n.e.cache.PutBlob(n.subkey("checked"), nil) // a miss only costs time
 		}
