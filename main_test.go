@@ -22,6 +22,9 @@ import (
 // binary is the linter under test. FASTGCL_BINARY skips building it.
 var binary = os.Getenv("FASTGCL_BINARY")
 
+// source is the patched tree of the binary, if this test built it.
+var source string
+
 func TestMain(m *testing.M) {
 	os.Exit(func() int {
 		if binary == "" {
@@ -39,7 +42,7 @@ func TestMain(m *testing.M) {
 				fmt.Fprintln(os.Stderr, err)
 				return 1
 			}
-			binary = filepath.Join(dir, "gcl")
+			binary, source = filepath.Join(dir, "gcl"), b.main
 		}
 		return m.Run()
 	}())
@@ -757,4 +760,18 @@ func TestFailedCacheWritesDoNotLoseFindings(t *testing.T) {
 			m.lint()
 		})
 	}
+}
+
+// The tests in _overlay compile only inside the patched tree.
+func TestOverlay(t *testing.T) {
+	t.Parallel()
+	if source == "" {
+		t.Skip("FASTGCL_BINARY comes without its source tree")
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-run", "HashFact", "./pkg/goanalysis")
+	cmd.Dir = source
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.NotContains(t, string(out), "no tests to run")
 }

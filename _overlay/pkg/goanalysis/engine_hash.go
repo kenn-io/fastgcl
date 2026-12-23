@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 )
 
 // maxFactDepth bounds hashFact on a cyclic value, which gob cannot encode either.
@@ -76,13 +77,9 @@ func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 		hashValue(w, v.Elem(), decoded, depth+1)
 	case reflect.Struct:
 		t := v.Type()
-		// In decoded data, a type without its own encoding can still have
-		// unexported fields. They were not transmitted, but can repeat the
-		// others, as an index does.
-		all := decoded && reflect.PointerTo(t).Implements(gobDecoderType)
 		fmt.Fprintf(w, "struct %d{", t.NumField())
 		for i := range t.NumField() {
-			if all || t.Field(i).IsExported() {
+			if (decoded || t.Field(i).IsExported()) && !repeatsOtherFields(t, i) {
 				fmt.Fprintf(w, "%d:", i)
 				hashValue(w, v.Field(i), decoded, depth+1)
 			}
@@ -123,7 +120,13 @@ func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 	}
 }
 
-var gobDecoderType = reflect.TypeFor[gob.GobDecoder]()
+// repeatsOtherFields reports whether field i of t is known to hold nothing but
+// what other fields hold. NilAway's ordered map has an index of its pairs, and
+// its facts are large.
+func repeatsOtherFields(t reflect.Type, i int) bool {
+	return t.PkgPath() == "go.uber.org/nilaway/util/orderedmap" &&
+		strings.HasPrefix(t.Name(), "OrderedMap[") && t.Field(i).Name == "inner"
+}
 
 func gobEncoder(v reflect.Value) (gob.GobEncoder, bool) {
 	if !v.CanInterface() || v.Kind() == reflect.Pointer && v.IsNil() || v.Kind() == reflect.Interface {
