@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/packages"
@@ -65,6 +66,9 @@ type engine struct {
 
 	passMu    sync.Mutex
 	passToPkg map[*analysis.Pass]*packages.Package
+
+	statsMu      sync.Mutex
+	analyzerTime map[string]float64
 }
 
 // node is one package of the import graph.
@@ -100,6 +104,8 @@ type node struct {
 	issues    []*result.Issue
 	actions   map[*analysis.Analyzer]*action
 	err       error
+
+	stats nodeStats
 }
 
 type bitset []uint64
@@ -122,8 +128,9 @@ func (b bitset) each(f func(int)) {
 
 // summary is the cached outcome of a package for its importers.
 type summary struct {
-	Output cache.Digest
-	Facts  map[string][]byte // by analyzer name
+	Output cache.Digest            // covers Parts
+	Parts  map[string]cache.Digest // the API and the facts of each analyzer
+	Facts  map[string][]byte       // by analyzer name
 
 	// Base is the output without the declarations that test files add. It
 	// equals the Base of the plain package if test files change nothing that
@@ -145,6 +152,8 @@ func newEngine(log logutils.Log, pkgCache *cache.Cache, loadMode LoadMode, sw *t
 		cpu:       make(chan struct{}, procs),
 		pkgSlot:   make(chan struct{}, procs),
 		passToPkg: map[*analysis.Pass]*packages.Package{},
+
+		analyzerTime: map[string]float64{},
 	}
 
 	seen := map[*analysis.Analyzer]bool{}
@@ -182,9 +191,12 @@ var checkOnly []*packages.Package
 func SetTypeCheckOnly(pkgs []*packages.Package) { checkOnly = pkgs }
 
 func (e *engine) run(pkgs []*packages.Package) {
+	done := TrackSpan("build graph")
 	e.buildGraph(pkgs, checkOnly)
+	done()
 	checkOnly = nil
 
+	defer TrackSpan("analyze")()
 	var wg sync.WaitGroup
 	for _, n := range e.nodes {
 		wg.Go(n.process)
@@ -269,16 +281,19 @@ func (e *engine) node(pkg *types.Package) *node {
 }
 
 func (n *node) process() {
+	waiting := time.Now()
 	for _, d := range n.direct {
 		<-d.digested
 	}
 	if n.plain != nil {
 		<-n.plain.digested
 	}
+	n.trackWait("imports", waiting)
 	published := false
 	publish := func() {
 		if !published {
 			published = true
+			n.stats.ready = time.Now()
 			close(n.digested)
 		}
 	}
@@ -289,42 +304,57 @@ func (n *node) process() {
 		}
 	}()
 
-	if n.reusePlain() {
-		return
+	reused := false
+	n.track("compute key", func() {
+		if reused = n.reusePlain(); !reused {
+			n.err = n.computeKey()
+		}
+	})
+	if reused {
+		n.stats.action = "variant"
 	}
-	if err := n.computeKey(); err != nil {
-		n.err = err
+	if reused || n.err != nil {
 		return
 	}
 
 	// Findings and outputs are cached apart: another lint configuration run
 	// may have stored one without the other.
 	var sum summary
-	haveSummary, err := n.e.cache.GetGob(n.subkey(n.summaryKind()), &sum)
-	if err != nil {
-		n.e.log.Warnf("Failed to read summary of %s: %s", n.pkg.PkgPath, err)
-	}
-	if n.initial {
-		n.fromCache = n.loadIssues()
-	}
+	var haveSummary bool
 	checked := !n.checkOnly
-	if n.checkOnly {
-		_, err := n.e.cache.GetBlob(n.subkey("checked"))
-		checked = err == nil
-	}
+	n.track("read cache", func() {
+		var err error
+		haveSummary, err = n.e.cache.GetGob(n.subkey(n.summaryKind()), &sum)
+		if err != nil {
+			n.e.log.Warnf("Failed to read summary of %s: %s", n.pkg.PkgPath, err)
+		}
+		if n.initial {
+			n.fromCache = n.loadIssues()
+		}
+		if n.checkOnly {
+			_, err := n.e.cache.GetBlob(n.subkey("checked"))
+			checked = err == nil
+		}
+	})
 	if haveSummary {
 		n.summary = sum
 		n.output = sum.Output
 		if checked && (!n.initial || n.fromCache) {
 			n.setCachedFacts(sum.Facts)
+			n.stats.action = "cached"
 			return
 		}
 	}
 
 	debugf("analyze %s key %x: summary cached %t, issues cached %t", n.pkg.ID, n.key[:6], haveSummary, n.fromCache)
 
+	n.stats.action = "analyzed"
+	waiting = time.Now()
 	n.e.pkgSlot <- struct{}{}
 	defer func() { <-n.e.pkgSlot }()
+	n.trackWait("package slot", waiting)
+	n.stats.start = time.Now()
+	defer func() { n.stats.end = time.Now() }()
 
 	n.analyze(func() {
 		if n.err == nil && !haveSummary {
@@ -373,9 +403,10 @@ func (n *node) reusePlain() bool {
 	return true
 }
 
-// computeKey hashes everything the results of the package depend on.
+// computeKey hashes everything the results of the package depend on: its own
+// files and settings, and the outputs of its transitive imports.
 func (n *node) computeKey() error {
-	h, err := cache.NewDigest("package")
+	h, err := cache.NewDigest("package files")
 	if err != nil {
 		return err
 	}
@@ -404,6 +435,12 @@ func (n *node) computeKey() error {
 	for _, path := range slices.Sorted(maps.Keys(pkg.Imports)) {
 		fmt.Fprintf(h, "import %s %s\n", path, pkg.Imports[path].ID)
 	}
+	n.stats.own = h.Sum()
+
+	if h, err = cache.NewDigest("package"); err != nil {
+		return err
+	}
+	fmt.Fprintf(h, "own %x\n", n.stats.own)
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
 		fmt.Fprintf(h, "dep %s %x\n", d.pkg.ID, d.output)

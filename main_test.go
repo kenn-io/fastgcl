@@ -328,6 +328,53 @@ func TestPlatforms(t *testing.T) {
 	assert.Zero(t, code, out)
 }
 
+func TestStatsExplainWhyPackagesWereAnalyzed(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	m := newModule(t, files)
+	lint := func() string {
+		dir := t.TempDir()
+		m.env = []string{"FASTGCL_STATS=" + dir, "GOOS=linux"}
+		m.runWith(m.cache)
+		return filepath.Join(dir, "linux.json")
+	}
+	compare := func(run, previous string) string {
+		out, err := exec.CommandContext(t.Context(), binary, "stats", run, previous).CombinedOutput()
+		require.NoError(t, err, string(out))
+		return string(out)
+	}
+	first := lint()
+
+	m.write(edited(files, "a/a.go", "{ _, _ = format, args }", "{ fmt.Printf(format, args...) }"))
+	second := lint()
+	out := compare(second, first)
+	assert.Regexp(t, `own files or settings +1 `, out)
+	assert.Regexp(t, `imports only +2 `, out)
+	// b and c import a directly, and nothing else about a changed.
+	assert.Regexp(t, `example\.com/m/a +facts printf +true +2 +\S+ +2 +\S+ +0 `, out)
+	assert.NotRegexp(t, `example\.com/m/a +api `, out)
+
+	assert.NotContains(t, compare(lint(), second), "imports only")
+}
+
+func TestPlatformsWriteStatsForEachSystem(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	delete(files, "c/c.go")
+	m := newModule(t, files)
+	dir := filepath.Join(t.TempDir(), "stats")
+	cmd := exec.CommandContext(t.Context(), binary, "platforms", "--goos", "linux,windows", "--", "./...")
+	cmd.Dir = m.dir
+	cmd.Env = append(os.Environ(), "GOLANGCI_LINT_CACHE="+m.cache, "GOFLAGS=", "GOWORK=off", "FASTGCL_STATS="+dir)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	for _, name := range []string{"linux.json", "linux.pprof", "windows.json", "windows.pprof"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		require.NoError(t, err)
+		assert.NotZero(t, info.Size(), name)
+	}
+}
+
 func TestPatchFailsWhenUpstreamChanged(t *testing.T) {
 	const module = "github.com/mgechev/revive"
 	saved := edits[module]

@@ -41,17 +41,17 @@ var edits = map[string][]edit{
 		{
 			"pkg/commands/run.go",
 			"func (c *runCommand) execute(_ *cobra.Command, _ []string) {\n",
-			"func (c *runCommand) execute(_ *cobra.Command, _ []string) {\n	tuneGC()\n\n",
+			"func (c *runCommand) execute(_ *cobra.Command, _ []string) {\n	tuneGC()\n	defer c.writeStats()\n\n",
 		},
 		{
 			"pkg/commands/root.go",
 			"		newRunCommand(log, info).cmd,\n",
-			"		newRunCommand(log, info).cmd,\n		newPlatformsCommand(),\n",
+			"		newRunCommand(log, info).cmd,\n		newPlatformsCommand(),\n		newStatsCommand(),\n",
 		},
 		{
 			"pkg/lint/package.go",
 			"	loadMode := findLoadMode(linters)\n",
-			"	loadMode := findLoadMode(linters)\n	baseFiles := l.startBaseFiles(ctx)\n",
+			"	loadMode := findLoadMode(linters)\n	defer trackLoad()()\n	baseFiles := l.startBaseFiles(ctx)\n",
 		},
 		{
 			"pkg/lint/package.go",

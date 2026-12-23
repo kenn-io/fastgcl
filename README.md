@@ -46,6 +46,25 @@ Type checking finds code that does not build on a system. It does not run the
 compiler's back end, so it misses the rare error that only code generation or
 the assembler reports.
 
+## Finding out where the time goes
+
+Set `FASTGCL_STATS` to a directory, and a run writes `<GOOS>.json` there. It
+holds the phases of the run and, for each package, whether it was cached and how
+long each stage took. `platforms` also writes a CPU profile, `<GOOS>.pprof`, in
+which samples carry the labels `stage` and `package`.
+
+```sh
+FASTGCL_STATS=/tmp/before custom-gcl platforms --goos linux,windows,darwin -- ./...
+# edit something
+FASTGCL_STATS=/tmp/after custom-gcl platforms --goos linux,windows,darwin -- ./...
+custom-gcl stats /tmp/after/linux.json /tmp/before/linux.json
+go tool pprof -tagroot stage -top custom-gcl /tmp/after/linux.pprof
+```
+
+With two runs, `stats` shows why packages were analyzed again: which part of
+which import changed, its API or the facts of one analyzer, and how many
+packages that alone made stale. Without the variable nothing is recorded.
+
 ## Known differences
 
 - Messages that name a position in *another* package can show an old line number

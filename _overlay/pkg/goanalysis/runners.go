@@ -39,6 +39,8 @@ func runAnalyzers(cfg runAnalyzersConfig, lintCtx *linter.Context) ([]*result.Is
 	fileCache.Store(lintCtx.PkgCache)
 	e := newEngine(log, lintCtx.PkgCache, cfg.getLoadMode(), sw, cfg.getAnalyzers())
 	e.run(pkgs)
+	defer e.recordStats()
+	defer TrackSpan("collect issues")()
 
 	diags, errs := e.extractDiagnostics(pkgs)
 

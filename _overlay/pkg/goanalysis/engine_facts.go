@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -111,20 +112,25 @@ func visibleFacts(pkg *types.Package, facts map[factKey]analysis.Fact, enc *obje
 func (n *node) saveSummary() {
 	sum := summary{Facts: map[string][]byte{}}
 	if n.imported {
-		if err := n.summarize(&sum); err != nil {
+		var err error
+		n.track("summarize", func() { err = n.summarize(&sum) })
+		if err != nil {
 			// Importers may see any change of the package. Leave the summary
 			// out of the cache, which needs all facts.
 			n.e.log.Warnf("Failed to summarize %s: %s", n.pkg.PkgPath, err)
 			n.output = n.key
+			n.summary.Parts = map[string]cache.Digest{"unknown": n.key}
 			return
 		}
 		n.saveTypes()
 	}
 	n.summary, n.output = sum, sum.Output
 
-	if err := n.e.cache.PutGob(n.subkey(n.summaryKind()), sum); err != nil {
-		n.e.log.Warnf("Failed to save summary of %s: %s", n.pkg.PkgPath, err)
-	}
+	n.track("write cache", func() {
+		if err := n.e.cache.PutGob(n.subkey(n.summaryKind()), sum); err != nil {
+			n.e.log.Warnf("Failed to save summary of %s: %s", n.pkg.PkgPath, err)
+		}
+	})
 }
 
 func (n *node) summarize(sum *summary) error {
@@ -143,11 +149,14 @@ func (n *node) summarize(sum *summary) error {
 		}
 		sum.Facts[a.Name] = buf.Bytes()
 	}
-	output, err := n.digest(enc, nil)
-	if err != nil {
+	var err error
+	if sum.Parts, err = n.digest(enc, nil); err != nil {
 		return err
 	}
-	sum.Output, sum.Base = output, output
+	if sum.Output, err = joinParts(sum.Parts); err != nil {
+		return err
+	}
+	sum.Base = sum.Output
 
 	if n.plain == nil || n.sameSrc || n.plain.err != nil {
 		return nil
@@ -156,16 +165,33 @@ func (n *node) summarize(sum *summary) error {
 	for _, name := range n.plain.summary.Names {
 		keep[name] = true
 	}
-	sum.Base, err = n.digest(enc, keep)
+	base, err := n.digest(enc, keep)
+	if err != nil {
+		return err
+	}
+	sum.Base, err = joinParts(base)
 	return err
 }
 
-// digest hashes what importers can observe of the package-level names, or of
-// all names if names is nil.
-func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (cache.Digest, error) {
+func joinParts(parts map[string]cache.Digest) (cache.Digest, error) {
 	h, err := cache.NewDigest("output")
 	if err != nil {
 		return cache.Digest{}, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(parts)) {
+		fmt.Fprintf(h, "%s %x\n", name, parts[name])
+	}
+	return h.Sum(), nil
+}
+
+// digest hashes what importers can observe of the package-level names, or of
+// all names if names is nil. The API and the facts of each analyzer are apart,
+// so statistics can tell which one changed.
+func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[string]cache.Digest, error) {
+	parts := map[string]cache.Digest{}
+	h, err := cache.NewDigest("api")
+	if err != nil {
+		return nil, err
 	}
 	// Export a package that holds just these declarations, without a file set:
 	// moving a declaration does not change what importers see.
@@ -177,21 +203,27 @@ func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (cache.Dig
 		}
 	}
 	if err := writeExport(h, token.NewFileSet(), pkg); err != nil {
-		return cache.Digest{}, err
+		return nil, err
 	}
+	parts["api"] = h.Sum()
 	for _, a := range n.factAnalyzers() {
-		fmt.Fprintf(h, "facts %s\n", a.Name)
+		if h, err = cache.NewDigest("facts"); err != nil {
+			return nil, err
+		}
 		for _, f := range visibleFacts(n.pkg.Types, n.facts[a].facts(), enc, names) {
 			fmt.Fprintf(h, "fact %q %T ", f.Path, f.Fact)
 			if err := hashFact(h, f.Fact); err != nil {
-				return cache.Digest{}, err
+				return nil, err
 			}
 		}
+		parts["facts "+a.Name] = h.Sum()
 	}
-	return h.Sum(), nil
+	return parts, nil
 }
 
-func (n *node) saveTypes() {
+func (n *node) saveTypes() { n.track("write types", n.writeTypes) }
+
+func (n *node) writeTypes() {
 	var buf bytes.Buffer
 	if err := writeExport(&buf, n.pkg.Fset, n.pkg.Types); err != nil {
 		return // importers load the declarations

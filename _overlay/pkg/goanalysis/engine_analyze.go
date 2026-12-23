@@ -15,6 +15,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/gcexportdata"
@@ -49,9 +50,11 @@ type action struct {
 	pass        *analysis.Pass
 }
 
-func (e *engine) onCPU(f func()) {
-	e.cpu <- struct{}{}
-	defer func() { <-e.cpu }()
+func (n *node) onCPU(f func()) {
+	waiting := time.Now()
+	n.e.cpu <- struct{}{}
+	defer func() { <-n.e.cpu }()
+	n.trackWait("cpu", waiting)
 	f()
 }
 
@@ -68,7 +71,7 @@ func (n *node) analyze(factsDone func()) {
 		}
 	}
 
-	n.e.onCPU(func() { n.err = n.checkSource(n.e.loadMode, true) })
+	n.onCPU(func() { n.err = n.checkSource(n.e.loadMode, true) })
 	n.analyzed = true
 	n.loaded.Store(true)
 	if n.err == nil && (len(pkg.Errors) != 0 || pkg.IllTyped) {
@@ -148,7 +151,11 @@ func (act *action) run() {
 			return
 		}
 	}
-	act.n.e.onCPU(func() { act.n.e.sw.TrackStage(act.a.Name, act.exec) })
+	act.n.onCPU(func() {
+		act.n.e.sw.TrackStage(act.a.Name, func() {
+			act.n.e.trackAnalyzer(act.a.Name, act.n.track("run analyzers", act.exec))
+		})
+	})
 }
 
 func (act *action) exec() {
@@ -245,9 +252,11 @@ func (n *node) ensureTypes() error {
 		if n.typesErr = n.loadImports(); n.typesErr != nil {
 			return
 		}
-		n.e.onCPU(func() {
+		n.onCPU(func() {
 			defer n.loaded.Store(true)
-			if n.readTypes() {
+			found := false
+			n.track("read types", func() { found = n.readTypes() })
+			if found {
 				return
 			}
 			n.typesErr = n.checkSource(n.e.loadMode, false)
@@ -294,14 +303,16 @@ func (n *node) checkSource(loadMode LoadMode, bodies bool) error {
 		mode = parser.ParseComments
 	}
 	pkg.Syntax = make([]*ast.File, 0, len(pkg.CompiledGoFiles))
-	for _, file := range pkg.CompiledGoFiles {
-		f, err := parser.ParseFile(pkg.Fset, file, nil, mode)
-		if err != nil {
-			pkg.Errors = append(pkg.Errors, n.convertError(err)...)
-			continue
+	n.track("parse", func() {
+		for _, file := range pkg.CompiledGoFiles {
+			f, err := parser.ParseFile(pkg.Fset, file, nil, mode)
+			if err != nil {
+				pkg.Errors = append(pkg.Errors, n.convertError(err)...)
+				continue
+			}
+			pkg.Syntax = append(pkg.Syntax, f)
 		}
-		pkg.Syntax = append(pkg.Syntax, f)
-	}
+	})
 	if len(pkg.Errors) != 0 {
 		pkg.IllTyped = true
 		n.setTypes(types.NewPackage(pkg.PkgPath, pkg.Name))
@@ -365,8 +376,14 @@ func (n *node) checkSource(loadMode LoadMode, bodies bool) error {
 		Sizes:            types.SizesFor(build.Default.Compiler, build.Default.GOARCH),
 		IgnoreFuncBodies: !bodies,
 	}
-	// Errors are recorded by tc.Error.
-	_ = types.NewChecker(tc, pkg.Fset, pkg.Types, pkg.TypesInfo).Files(pkg.Syntax)
+	stage := "check types"
+	if !bodies {
+		stage = "check declarations"
+	}
+	n.track(stage, func() {
+		// Errors are recorded by tc.Error.
+		_ = types.NewChecker(tc, pkg.Fset, pkg.Types, pkg.TypesInfo).Files(pkg.Syntax)
+	})
 
 	pkg.IllTyped = len(pkg.Errors) != 0
 	for _, d := range n.direct {

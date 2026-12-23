@@ -17,6 +17,9 @@ import (
 // Packages with the same files there are type checked but not linted.
 const EnvBaseGOOS = "GCL_BASE_GOOS"
 
+// trackLoad measures the go command and the decoding of its output.
+func trackLoad() func() { return goanalysis.TrackSpan("load packages") }
+
 // filesByDir returns the Go files of each package directory, tests included.
 func filesByDir(pkgs []*packages.Package) map[string]string {
 	names := map[string]map[string]bool{}
@@ -70,6 +73,7 @@ func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (map[string]s
 		ch <- listed{filesByDir(pkgs), err}
 	}()
 	return func() (map[string]string, error) {
+		defer goanalysis.TrackSpan("wait for base files")()
 		r := <-ch
 		return r.files, r.err
 	}
