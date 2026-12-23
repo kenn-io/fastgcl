@@ -166,7 +166,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 		analyzers = nil
 	}
 	for _, a := range analyzers {
-		for _, f := range visibleFacts(pkg, n.facts[a].facts(), enc, nil) {
+		for _, f := range n.sent[a] {
 			to, path := whole, f.Path
 			if path != "" {
 				name, _, _ := strings.Cut(path, ".")

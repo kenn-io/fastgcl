@@ -31,10 +31,12 @@ type factKey struct {
 // instead of each importer copying the facts of all its dependencies.
 type factSet struct {
 	decode sync.Once
-	raw    []byte // cached encoding, decoded on first use
+	raw    []byte        // cached encoding, decoded on first use
+	sent   []encodedFact // or what it decodes to
 	n      *node
 
-	m map[factKey]analysis.Fact
+	m   map[factKey]analysis.Fact
+	err error
 }
 
 // encodedFact is the cached form of a fact.
@@ -44,14 +46,25 @@ type encodedFact struct {
 }
 
 func (s *factSet) facts() map[factKey]analysis.Fact {
+	if err := s.load(); err != nil {
+		panic(err)
+	}
+	return s.m
+}
+
+func (s *factSet) load() error {
 	s.decode.Do(func() {
-		if s.raw == nil {
+		if s.raw == nil && s.sent == nil {
 			return
 		}
 		s.m = map[factKey]analysis.Fact{}
-		var encoded []encodedFact
-		if err := gob.NewDecoder(bytes.NewReader(s.raw)).Decode(&encoded); err != nil {
-			panic(fmt.Sprintf("decode facts of %s: %v", s.n.pkg.PkgPath, err))
+		encoded := s.sent
+		if encoded == nil {
+			var err error
+			if encoded, err = decodeFacts(s.raw); err != nil {
+				s.err = fmt.Errorf("decode facts of %s: %w", s.n.pkg.PkgPath, err)
+				return
+			}
 		}
 		for _, f := range encoded {
 			key := factKey{typ: factType(f.Fact)}
@@ -65,9 +78,15 @@ func (s *factSet) facts() map[factKey]analysis.Fact {
 			}
 			s.m[key] = f.Fact
 		}
-		s.raw = nil
+		s.raw, s.sent = nil, nil
 	})
-	return s.m
+	return s.err
+}
+
+func decodeFacts(raw []byte) ([]encodedFact, error) {
+	var facts []encodedFact
+	err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&facts)
+	return facts, err
 }
 
 func (n *node) setCachedFacts(facts map[string][]byte) {
@@ -79,10 +98,17 @@ func (n *node) setCachedFacts(facts map[string][]byte) {
 	}
 }
 
+// setSentFacts gives importers the facts that summarize decoded.
+func (n *node) setSentFacts() {
+	n.facts = make(map[*analysis.Analyzer]*factSet, len(n.sent))
+	for a, facts := range n.sent {
+		n.facts[a] = &factSet{sent: facts, n: n}
+	}
+	n.sent = nil
+}
+
 // visibleFacts returns the facts that importers can see, in a stable order.
-// If names is not nil, it keeps only facts about these package-level names and
-// what they contain, and facts about the package.
-func visibleFacts(pkg *types.Package, facts map[factKey]analysis.Fact, enc *objectpath.Encoder, names map[string]bool) []encodedFact {
+func visibleFacts(pkg *types.Package, facts map[factKey]analysis.Fact, enc *objectpath.Encoder) []encodedFact {
 	var visible []encodedFact
 	for k, f := range facts {
 		if k.obj == nil {
@@ -95,9 +121,6 @@ func visibleFacts(pkg *types.Package, facts map[factKey]analysis.Fact, enc *obje
 		path, err := enc.For(k.obj)
 		if err != nil {
 			continue // not addressable from another package
-		}
-		if name, _, _ := strings.Cut(string(path), "."); names != nil && !names[name] {
-			continue
 		}
 		visible = append(visible, encodedFact{Path: string(path), Fact: f})
 	}
@@ -138,9 +161,10 @@ func (n *node) summarize(sum *summary) error {
 	pkg := n.pkg.Types
 	sum.Names = pkg.Scope().Names()
 
+	n.sent = map[*analysis.Analyzer][]encodedFact{}
 	enc := new(objectpath.Encoder)
 	for _, a := range n.factAnalyzers() {
-		facts := visibleFacts(pkg, n.facts[a].facts(), enc, nil)
+		facts := visibleFacts(pkg, n.facts[a].facts(), enc)
 		if len(facts) == 0 {
 			continue
 		}
@@ -149,6 +173,11 @@ func (n *node) summarize(sum *summary) error {
 			return fmt.Errorf("encode %s facts: %w", a.Name, err)
 		}
 		sum.Facts[a.Name] = buf.Bytes()
+		// Importers get what a later run reads from the cache.
+		var err error
+		if n.sent[a], err = decodeFacts(buf.Bytes()); err != nil {
+			return fmt.Errorf("decode %s facts: %w", a.Name, err)
+		}
 	}
 	sum.Interfaces = n.interfaceNames
 	var err error
@@ -203,6 +232,9 @@ func joinParts(parts map[string]cache.Digest) (cache.Digest, error) {
 // digest hashes what importers can observe of the package-level names, or of
 // all names if names is nil. The API and the facts of each analyzer are apart,
 // so statistics can tell which one changed.
+//
+// If names is not nil, it covers only these package-level names and what they
+// contain, and facts about the package.
 func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[string]cache.Digest, error) {
 	parts := map[string]cache.Digest{}
 	api, err := n.describe(enc, false)
@@ -215,7 +247,10 @@ func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		for _, f := range visibleFacts(n.pkg.Types, n.facts[a].facts(), enc, names) {
+		for _, f := range n.sent[a] {
+			if name, _, _ := strings.Cut(f.Path, "."); names != nil && f.Path != "" && !names[name] {
+				continue
+			}
 			fmt.Fprintf(h, "fact %q %T ", f.Path, f.Fact)
 			if err := hashFact(h, f.Fact); err != nil {
 				return nil, err
@@ -337,19 +372,31 @@ func (act *action) eachFact(f func(d *node, k factKey, fact analysis.Fact)) {
 	for k, fact := range act.facts {
 		f(act.n, k, fact)
 	}
+	var owners []*node
 	act.n.closure.each(func(i int) {
-		d := act.n.e.nodes[i]
-		s := d.facts[act.a]
-		if s == nil {
-			return
-		}
-		if err := d.ensureTypes(); err != nil {
-			panic(err)
-		}
-		for k, fact := range s.facts() {
-			f(d, k, fact)
+		if d := act.n.e.nodes[i]; d.facts[act.a] != nil {
+			owners = append(owners, d)
 		}
 	})
+	// Decode in parallel. The first package of a run needs the facts of all.
+	errs := make([]error, len(owners))
+	var wg sync.WaitGroup
+	for i, d := range owners {
+		wg.Go(func() {
+			if errs[i] = d.ensureTypes(); errs[i] == nil {
+				errs[i] = d.facts[act.a].load()
+			}
+		})
+	}
+	wg.Wait()
+	for i, d := range owners {
+		if errs[i] != nil {
+			panic(errs[i])
+		}
+		for k, fact := range d.facts[act.a].facts() {
+			f(d, k, fact)
+		}
+	}
 }
 
 func (act *action) allObjectFacts() []analysis.ObjectFact {

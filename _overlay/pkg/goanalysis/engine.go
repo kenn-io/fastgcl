@@ -94,9 +94,10 @@ type node struct {
 	sameSrc  bool  // the variant has the files of plain
 	imported bool  // some package imports this one
 
-	digested chan struct{} // closed once the fields up to summary are final
-	own      cache.Digest  // files and settings of the package
-	key      cache.Digest  // own and the outputs of all imports
+	sent     map[*analysis.Analyzer][]encodedFact // facts as importers will see them
+	digested chan struct{}                        // closed once the fields up to summary are final
+	own      cache.Digest                         // files and settings of the package
+	key      cache.Digest                         // own and the outputs of all imports
 	output   cache.Digest
 	summary  summary
 
@@ -426,7 +427,11 @@ func (n *node) process() {
 		}
 		n.verifyOutput()
 		if n.err == nil && n.imported && !n.incomplete {
-			n.setCachedFacts(n.summary.Facts)
+			if haveSummary {
+				n.setCachedFacts(n.summary.Facts)
+			} else {
+				n.setSentFacts()
+			}
 		}
 		if n.err == nil && n.checkOnly {
 			_ = n.e.cache.PutBlob(n.subkey("checked"), nil) // a miss only costs time

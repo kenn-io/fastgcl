@@ -149,12 +149,20 @@ func (b *builder) build(ctx context.Context) error {
 		if module == golangciModule {
 			continue
 		}
+		if optional[module] && !b.downloads(module) {
+			continue
+		}
 		version, err := b.goOutput(ctx, "list", "-m", "-f", "{{.Version}}", module)
 		if err != nil {
 			return err
 		}
 		dir := filepath.Join(b.work, fmt.Sprintf("dep%d", i))
-		if err := b.unpack(ctx, module, version, dir); err != nil {
+		err = b.unpack(ctx, module, version, dir)
+		if optional[module] && errors.Is(err, errNoMatch) {
+			fmt.Fprintf(os.Stderr, "fastgcl: %s is slower than it could be: %v\n", module, err)
+			continue
+		}
+		if err != nil {
 			return err
 		}
 		if _, err := b.goOutput(ctx, "mod", "edit", "-replace", module+"="+dir); err != nil {
@@ -171,6 +179,17 @@ func (b *builder) build(ctx context.Context) error {
 		return err
 	}
 	return b.compile(ctx)
+}
+
+// downloads reports whether the configuration names the module as a plugin with
+// a version. A module can also be there because another one mentions it.
+func (b *builder) downloads(module string) bool {
+	for _, p := range b.cfg.Plugins {
+		if p.Module == module && p.Version != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // minTools is the oldest golang.org/x/tools that can store the types of a
@@ -210,6 +229,8 @@ func (b *builder) writeWords(ctx context.Context) error {
 	return os.WriteFile(words, []byte(strings.Join(slices.Sorted(maps.Keys(found)), "\n")+"\n"), 0o644)
 }
 
+var errNoMatch = errors.New("cannot patch")
+
 // unpack copies a module into dir and applies its edits.
 func (b *builder) unpack(ctx context.Context, module, version, dir string) error {
 	cmd := exec.CommandContext(ctx, "go", "mod", "download", "-json", module+"@"+version)
@@ -228,11 +249,11 @@ func (b *builder) unpack(ctx context.Context, module, version, dir string) error
 	for _, e := range edits[module] {
 		path := filepath.Join(dir, filepath.FromSlash(e.file))
 		data, err := os.ReadFile(path)
-		if err != nil {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		if n := strings.Count(string(data), e.old); n != 1 {
-			return fmt.Errorf("cannot patch %s@%s: %s has the expected text %d times, want once", module, version, e.file, n)
+			return fmt.Errorf("%w %s@%s: %s has the expected text %d times, want once", errNoMatch, module, version, e.file, n)
 		}
 		if err := os.WriteFile(path, []byte(strings.Replace(string(data), e.old, e.new, 1)), 0o644); err != nil {
 			return err
