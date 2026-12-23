@@ -7,9 +7,7 @@ import (
 	"go/ast"
 	"go/types"
 	"maps"
-	"reflect"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -82,29 +80,12 @@ var linterWords = sync.OnceValue(func() map[string]bool {
 	return words
 })
 
-//go:embed unaudited_modules.txt
-var unauditedModules string
-
 // observesMore reports whether the results of a can depend on declarations of
-// the main module that the linted package does not reach. It is true for code
-// that nobody has checked for this.
+// the main module that the linted package does not reach. It is true for
+// analyzers that nobody has checked for this.
 func observesMore(a *analysis.Analyzer) bool {
-	if a.Name == "gochecksumtype" { // lists all types of each import
-		return true
-	}
-	if a.Run == nil {
-		return true
-	}
-	fn := runtime.FuncForPC(reflect.ValueOf(a.Run).Pointer())
-	if fn == nil {
-		return true
-	}
-	for module := range strings.FieldsSeq(unauditedModules) {
-		if strings.HasPrefix(fn.Name(), module) {
-			return true
-		}
-	}
-	return false
+	return a.Name == "gochecksumtype" || // lists all types of each import
+		a.Run == nil || isUnchecked(a)
 }
 
 // listsPackages names the analyzers that list all declarations of the packages

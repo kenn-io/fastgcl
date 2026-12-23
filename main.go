@@ -167,7 +167,7 @@ func (b *builder) build(ctx context.Context) error {
 	if _, err := b.goOutput(ctx, "mod", "tidy"); err != nil {
 		return err
 	}
-	if err := b.writeLists(ctx); err != nil {
+	if err := b.writeWords(ctx); err != nil {
 		return err
 	}
 	return b.compile(ctx)
@@ -178,27 +178,14 @@ func (b *builder) build(ctx context.Context) error {
 // method belongs to. A plugin can require a newer one.
 const minTools = "golang.org/x/tools@v0.53.0"
 
-// auditedPlugins are the plugin modules whose linters observe no more than
-// _overlay/pkg/goanalysis/engine_uses.go accounts for.
-var auditedPlugins = []string{"go.kenn.io/kit"}
-
 var (
 	stringLiteral = regexp.MustCompile("`[^`]*`|\"(?:[^\"\\\\\\n]|\\\\.)*\"")
 	identifier    = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 )
 
-// writeLists generates the lists that engine_uses.go embeds.
-func (b *builder) writeLists(ctx context.Context) error {
+// writeWords generates the word list that engine_uses.go embeds.
+func (b *builder) writeWords(ctx context.Context) error {
 	dir := filepath.Join(b.main, "pkg", "goanalysis")
-	unaudited := []string{}
-	for _, p := range b.cfg.Plugins {
-		if !slices.Contains(auditedPlugins, p.Module) {
-			unaudited = append(unaudited, p.Module)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, "unaudited_modules.txt"), []byte(strings.Join(unaudited, "\n")+"\n"), 0o644); err != nil {
-		return err
-	}
 	// go list needs the embedded file to exist.
 	words := filepath.Join(dir, "linter_words.txt")
 	if err := os.WriteFile(words, nil, 0o644); err != nil {

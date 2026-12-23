@@ -91,6 +91,16 @@ var edits = map[string][]edit{
 			"diff output %q: %w\", formatter.Name(), patch, err)\n					}\n				} else {\n					clean.Save()\n				}\n",
 		},
 		{
+			"pkg/lint/lintersdb/builder_plugin_module.go",
+			"		customLinter := goanalysis.NewLinter(",
+			"		goanalysis.MarkPlugin(newPlugin, analyzers)\n		customLinter := goanalysis.NewLinter(",
+		},
+		{
+			"pkg/lint/lintersdb/builder_plugin_go.go",
+			"	customLinter := goanalysis.NewLinter(",
+			"	goanalysis.MarkPlugin(nil, analyzers)\n	customLinter := goanalysis.NewLinter(",
+		},
+		{
 			// Collect the files, then format them in parallel.
 			"pkg/goformat/runner.go",
 			"	return filepath.Walk(root, func(path string, f fs.FileInfo, err error) error {\n",

@@ -768,7 +768,7 @@ func TestOverlay(t *testing.T) {
 	if source == "" {
 		t.Skip("FASTGCL_BINARY comes without its source tree")
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-run", "HashFact", "./pkg/goanalysis")
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-run", "HashFact|PluginAnalyzers", "./pkg/goanalysis")
 	cmd.Dir = source
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
 	out, err := cmd.CombinedOutput()
