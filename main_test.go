@@ -240,6 +240,25 @@ func TestIncrementalRunsMatchColdRuns(t *testing.T) {
 	}
 }
 
+// Generated code can name its template as the source. Findings are about the Go
+// file.
+func TestLineDirectivesKeepTheGoFile(t *testing.T) {
+	const body = `package a
+
+import "os"
+
+// Remove removes it.
+func Remove() { os.Remove("x") }
+`
+	for name, directive := range map[string]string{"line comment": "//line a.tmpl:40\n", "block comment": "/*line a.tmpl:40:1*/ "} {
+		t.Run(name, func(t *testing.T) {
+			m := newModule(t, map[string]string{"a/a.go": directive + body})
+			line := 6 + strings.Count(directive, "\n")
+			m.lint().requireFinding(t, fmt.Sprintf("a/a.go:%d:", line), "errcheck")
+		})
+	}
+}
+
 func TestTypeErrorIsReportedUntilFixed(t *testing.T) {
 	t.Parallel()
 	files := chain()

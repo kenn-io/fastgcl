@@ -101,6 +101,66 @@ var edits = map[string][]edit{
 			"	goanalysis.MarkPlugin(nil, analyzers)\n	customLinter := goanalysis.NewLinter(",
 		},
 		{
+			// This parses every file of every run, and only line directives matter.
+			// The scanner accepts them in these two forms.
+			"pkg/result/processors/filename_unadjuster.go",
+			"	syntax, err := parser.ParseFile(fset, filename, nil, parser.ParseComments)\n",
+			`	src, err := os.ReadFile(filename)
+	if err != nil || !bytes.Contains(src, []byte("//line ")) && !bytes.Contains(src, []byte("/*line ")) {
+		return
+	}
+	syntax, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+`,
+		},
+		{"pkg/result/processors/filename_unadjuster.go", "import (\n", "import (\n	\"bytes\"\n"},
+		{"pkg/result/processors/filename_unadjuster.go", "	\"slices\"\n", "	\"os\"\n	\"slices\"\n"},
+		{
+			// Loading the rules type checks a part of the standard library. The go
+			// command keeps this process waiting meanwhile.
+			"pkg/golinters/gocritic/gocritic.go",
+			"type goCriticWrapper struct {\n",
+			"// LoadRules prepares the rules that come with gocritic. Later calls return the\n// result of the first one.\nvar LoadRules = sync.OnceValue(checkers.InitEmbeddedRules)\n\ntype goCriticWrapper struct {\n",
+		},
+		{"pkg/golinters/gocritic/gocritic.go", "err := checkers.InitEmbeddedRules()", "err := LoadRules()"},
+		{
+			"pkg/commands/run.go",
+			"	lintCtx, err := c.contextBuilder.Build(",
+			"	if enabled, err := c.dbManager.GetEnabledLintersMap(); err == nil && enabled[\"gocritic\"] != nil {\n		lint.WhileLoading = func() { _ = gocritic.LoadRules() } // gocritic reports the error\n	}\n\n	lintCtx, err := c.contextBuilder.Build(",
+		},
+		{
+			"pkg/commands/run.go",
+			"	\"github.com/golangci/golangci-lint/v2/pkg/goanalysis/load\"\n",
+			"	\"github.com/golangci/golangci-lint/v2/pkg/goanalysis/load\"\n	\"github.com/golangci/golangci-lint/v2/pkg/golinters/gocritic\"\n",
+		},
+		{
+			"pkg/lint/package.go",
+			"	l.prepareBuildContext()\n",
+			"	l.prepareBuildContext()\n	if WhileLoading != nil {\n		go WhileLoading()\n	}\n",
+		},
+		{
+			"pkg/result/processors/nolint_filter.go",
+			"	return filterIssuesErr(issues, p.shouldPassIssue)\n",
+			"	p.parsed = parseNolintFiles(issues)\n	defer func() { p.parsed = nil }()\n	return filterIssuesErr(issues, p.shouldPassIssue)\n",
+		},
+		{"pkg/result/processors/nolint_filter.go", "	fileCache      map[string]*fileData\n", "	fileCache      map[string]*fileData\n	parsed         map[string]parsedFile\n"},
+		{
+			"pkg/result/processors/nolint_filter.go",
+			`	// Don't use cached AST because they consume a lot of memory on large projects.
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, issue.FilePath(), nil, parser.ParseComments)
+	if err != nil {
+		// Don't report error because it's already must be reporter by typecheck or go/analysis.
+		return fd
+	}
+`,
+			`	fset, f := p.parsed[issue.FilePath()].fset, p.parsed[issue.FilePath()].file
+	if f == nil {
+		return fd
+	}
+`,
+		},
+		{"pkg/result/processors/nolint_filter.go", "	\"go/parser\"\n", ""},
+		{
 			// Collect the files, then format them in parallel.
 			"pkg/goformat/runner.go",
 			"	return filepath.Walk(root, func(path string, f fs.FileInfo, err error) error {\n",
