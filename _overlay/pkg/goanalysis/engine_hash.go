@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 )
 
 // maxFactDepth bounds hashFact on a cyclic value, which gob cannot encode either.
@@ -28,8 +29,8 @@ func hashFact(w io.Writer, fact any) (err error) {
 }
 
 // hashValue covers what gob transmits, which is the exported fields. A type
-// with its own encoding is decoded again, and then all fields count, because
-// only transmitted data is left in them.
+// with its own encoding is decoded again, and then all its fields count,
+// because only transmitted data is left in them.
 func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 	if depth > maxFactDepth {
 		panic("too deep")
@@ -78,7 +79,7 @@ func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 		t := v.Type()
 		fmt.Fprintf(w, "struct %d{", t.NumField())
 		for i := range t.NumField() {
-			if decoded || t.Field(i).IsExported() {
+			if (decoded || t.Field(i).IsExported()) && !repeatsOtherFields(t, i) {
 				fmt.Fprintf(w, "%d:", i)
 				hashValue(w, v.Field(i), decoded, depth+1)
 			}
@@ -117,6 +118,14 @@ func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 	default: // func, chan and unsafe.Pointer, which gob skips
 		io.WriteString(w, "skipped;")
 	}
+}
+
+// repeatsOtherFields reports whether field i of t is known to hold nothing but
+// what other fields hold. NilAway's ordered map has an index of its pairs, and
+// its facts are large.
+func repeatsOtherFields(t reflect.Type, i int) bool {
+	return t.PkgPath() == "go.uber.org/nilaway/util/orderedmap" &&
+		strings.HasPrefix(t.Name(), "OrderedMap[") && t.Field(i).Name == "inner"
 }
 
 func gobEncoder(v reflect.Value) (gob.GobEncoder, bool) {

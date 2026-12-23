@@ -21,9 +21,11 @@ replaces that part (`_overlay/pkg/goanalysis/engine*.go`):
 
 - **Nothing is compiled.** Types come from source. Imported packages need only
   their declarations, and those are cached.
-- **A change stops where its effect stops.** The cache key of a package covers
-  its own files and what it can observe of its imports: their API and their
-  analysis facts, without positions. Editing a function body lints one package.
+- **A change stops where its effect stops.** A package is linted again when its
+  own files change, or when a declaration that it uses changes: the type, the
+  value, or what a linter concluded about it. Editing a function body, or adding
+  a method that an importer does not use, lints one package.
+- **`fmt` formats files in parallel**, with its output in the same order.
 - **Formatters remember clean files**, so an edit in a large package formats one
   file.
 - **A dependency update** lints only the packages it affects, unless
@@ -46,12 +48,47 @@ Type checking finds code that does not build on a system. It does not run the
 compiler's back end, so it misses the rare error that only code generation or
 the assembler reports.
 
+## Finding out where the time goes
+
+Set `FASTGCL_STATS` to a directory, and a run writes `<GOOS>.json` there. It
+holds the phases of the run and, for each package, whether it was cached and how
+long each stage took. `platforms` also writes a CPU profile, `<GOOS>.pprof`, in
+which samples carry the labels `stage` and `package`.
+
+```sh
+FASTGCL_STATS=/tmp/before custom-gcl platforms --goos linux,windows,darwin -- ./...
+# edit something
+FASTGCL_STATS=/tmp/after custom-gcl platforms --goos linux,windows,darwin -- ./...
+custom-gcl stats /tmp/after/linux.json /tmp/before/linux.json
+go tool pprof -tagroot stage -top custom-gcl /tmp/after/linux.pprof
+```
+
+With two runs, `stats` shows why packages were analyzed again: which part of
+which import changed, its API or the facts of one analyzer, and how many
+packages that alone made stale. Without the variable nothing is recorded.
+
+## Checking the cache
+
+A cached result is wrong if a linter observed something that the cache key does
+not cover. Set `FASTGCL_VERIFY=1` to look for that. The run then analyzes every
+package of the main module, also those it could have reused, and fails with a
+list of differences. It takes about as long as a run without a cache. Use it for
+a share of CI runs, with the cache that other runs left.
+
 ## Known differences
 
 - Messages that name a position in *another* package can show an old line number
   until that package's API or facts change.
+- A finding of NilAway that points into another package has the right line, but
+  always column 1. golangci-lint reports the column in the first run and column 1
+  in later ones.
 - When a package does not type check, golangci-lint cancels the other packages.
   fastgcl lints them and reports both.
+- NilAway, `gochecksumtype` and plugins not listed in `auditedPlugins`
+  (`plugins.go`) can look at declarations that a package does not use. When one of
+  them is enabled, any change to an import's API or facts lints the package
+  again. `contextcheck` has nearly the same effect. Run NilAway in a separate
+  configuration.
 - A plugin that reads the requirements in `go.mod` must be added to
   `readsRequirements` in `engine.go`. None of the current plugins does.
 - NilAway gains less. Its facts include unexported functions and positions, so

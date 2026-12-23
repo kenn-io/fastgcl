@@ -17,6 +17,12 @@ func (n *node) loadIssues() bool {
 	if !found {
 		return false
 	}
+	n.setCachedIssues(encoded)
+	return true
+}
+
+func (n *node) setCachedIssues(encoded []EncodingIssue) {
+	n.cachedIssues = encoded
 	for _, i := range encoded {
 		n.issues = append(n.issues, &result.Issue{
 			FromLinter:           i.FromLinter,
@@ -30,7 +36,6 @@ func (n *node) loadIssues() bool {
 			ExpectedNoLintLinter: i.ExpectedNoLintLinter,
 		})
 	}
-	return true
 }
 
 func (e *engine) cachedIssues() []*result.Issue {
@@ -63,9 +68,11 @@ func (e *engine) saveIssues(issues []*result.Issue) {
 		if !n.initial || n.fromCache || n.err != nil {
 			continue
 		}
+		n.verifyIssues(perPkg[n.pkg])
 		if err := e.cache.PutGob(n.subkey("issues"), perPkg[n.pkg]); err != nil {
 			e.log.Infof("Failed to save issues of %s: %s", n.pkg.PkgPath, err)
 		}
+		n.saveRecord("issues", record{Issues: perPkg[n.pkg]})
 	}
 	e.cache.Close()
 }

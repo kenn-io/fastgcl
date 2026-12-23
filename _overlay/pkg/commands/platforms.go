@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/golangci/golangci-lint/v2/pkg/exitcodes"
+	"github.com/golangci/golangci-lint/v2/pkg/goanalysis"
 	"github.com/golangci/golangci-lint/v2/pkg/lint"
 )
 
@@ -55,6 +57,14 @@ func runPlatforms(goos, args []string) error {
 		return err
 	}
 
+	// Each system gets its own profile beside its statistics.
+	stats := os.Getenv(goanalysis.EnvStats)
+	if stats != "" {
+		if err := os.MkdirAll(stats, 0o755); err != nil {
+			return err
+		}
+	}
+
 	type outcome struct {
 		out  bytes.Buffer
 		err  error
@@ -65,7 +75,11 @@ func runPlatforms(goos, args []string) error {
 	for i, name := range goos {
 		wg.Go(func() {
 			start := time.Now()
-			cmd := exec.Command(self, slices.Concat([]string{"run", "--allow-parallel-runners"}, args)...)
+			run := []string{"run", "--allow-parallel-runners"}
+			if stats != "" {
+				run = append(run, "--cpu-profile-path", filepath.Join(stats, name+".pprof"))
+			}
+			cmd := exec.Command(self, slices.Concat(run, args)...)
 			cmd.Env = append(os.Environ(), "GOOS="+name, envProcs+"="+strconv.Itoa(len(goos)))
 			if i > 0 {
 				cmd.Env = append(cmd.Env, lint.EnvBaseGOOS+"="+goos[0])

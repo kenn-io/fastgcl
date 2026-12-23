@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -160,10 +161,53 @@ func (b *builder) build(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := b.goOutput(ctx, "mod", "edit", "-require", minTools); err != nil {
+		return err
+	}
 	if _, err := b.goOutput(ctx, "mod", "tidy"); err != nil {
 		return err
 	}
+	if err := b.writeWords(ctx); err != nil {
+		return err
+	}
 	return b.compile(ctx)
+}
+
+// minTools is the oldest golang.org/x/tools that can store the types of a
+// package correctly. Older ones forget which package an unexported interface
+// method belongs to. A plugin can require a newer one.
+const minTools = "golang.org/x/tools@v0.53.0"
+
+var (
+	stringLiteral = regexp.MustCompile("`[^`]*`|\"(?:[^\"\\\\\\n]|\\\\.)*\"")
+	identifier    = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+)
+
+// writeWords generates the word list that engine_uses.go embeds.
+func (b *builder) writeWords(ctx context.Context) error {
+	dir := filepath.Join(b.main, "pkg", "goanalysis")
+	// go list needs the embedded file to exist.
+	words := filepath.Join(dir, "linter_words.txt")
+	if err := os.WriteFile(words, nil, 0o644); err != nil {
+		return err
+	}
+	files, err := b.goOutput(ctx, "list", "-deps", "-f", `{{if not .Standard}}{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{end}}`, "./cmd/golangci-lint")
+	if err != nil {
+		return err
+	}
+	found := map[string]bool{}
+	for file := range strings.FieldsFuncSeq(files, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		for _, literal := range stringLiteral.FindAll(data, -1) {
+			for _, word := range identifier.FindAll(literal, -1) {
+				found[string(word)] = true
+			}
+		}
+	}
+	return os.WriteFile(words, []byte(strings.Join(slices.Sorted(maps.Keys(found)), "\n")+"\n"), 0o644)
 }
 
 // unpack copies a module into dir and applies its edits.

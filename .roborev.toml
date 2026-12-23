@@ -1,0 +1,53 @@
+review_guidelines = """
+fastgcl builds golangci-lint with a different engine: it loads packages,
+schedules analyzers and caches results in its own way. The linters are
+unchanged. People replace their linter with it and trust it to gate merges.
+
+## What matters most
+
+A cached run must report what a run with an empty cache reports. Losing a
+finding or a type error is the worst defect this repository can have, because
+nobody notices it. Rank such findings high, and look for them first in
+`_overlay/pkg/goanalysis`:
+
+- An input that can change a result but is missing from a cache key, a digest or
+  a recorded use. Examples are two different types or facts with the same
+  digest, a declaration that a linter observes but `findUses` does not record,
+  and a build setting or file that no key covers.
+- A linter that looks at more than the declarations a package reaches, and is
+  not covered by `observesMore`, `listsPackages`, the rule for packages outside
+  the main module, or the method rule in `visibleMethods`. Name the linter and
+  the code that looks there.
+- Results of one package variant, platform or configuration used for another.
+- An error that is cached, swallowed, or reported on the first run only.
+
+Give a concrete case: the source before and after the edit, and the finding that
+differs between a cached run and an empty-cache run. A case that can be added to
+`TestIncrementalRunsMatchColdRuns` or a test like it is best.
+
+Also in scope: a difference from golangci-lint in findings, output, exit code or
+changed files that the README does not list, data races, deadlocks, and work
+that goes on after a command returns.
+
+## Not findings
+
+- Linting a package again without need. It is a performance matter. Report it
+  only if a change makes it common, and say which edit causes it.
+- The differences listed under "Known differences" in the README.
+- Support for golangci-lint releases other than `golangciVersion`. The builder
+  refuses them on purpose.
+- An entry in `patches.go` that could stop matching after an upstream change.
+  Each must match exactly once, and the build fails otherwise.
+- Old cache entries. The version of the binary is part of every key, so a new
+  build does not read them. Do not ask for migration or compatibility code.
+- Suspected compile errors in `_overlay`. Its files compile only inside the
+  patched golangci-lint tree, and the tests build that tree.
+
+## Trust
+
+The user runs fastgcl on repositories and with plugins that they chose and that
+`go build` would run as well. The source tree, configuration, plugins, module
+cache and lint cache belong to that user. Do not report attacks that need
+control over one of them. Do report a linted source tree that makes fastgcl run
+code or write outside its cache where golangci-lint would not.
+"""

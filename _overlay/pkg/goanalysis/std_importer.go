@@ -20,7 +20,7 @@ func StdImporter() types.Importer {
 		}
 		if std := stdPackages.Load(); std != nil {
 			if n := (*std)[path]; n != nil && n.loaded.Load() {
-				return n.pkg.Types, nil
+				return n.exported, nil
 			}
 		}
 		return nil, fmt.Errorf("can't find import: %q", path)

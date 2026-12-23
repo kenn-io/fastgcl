@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -55,7 +56,7 @@ func (s *factSet) facts() map[factKey]analysis.Fact {
 		for _, f := range encoded {
 			key := factKey{typ: factType(f.Fact)}
 			if f.Path != "" {
-				obj, err := objectpath.Object(s.n.pkg.Types, objectpath.Path(f.Path))
+				obj, err := objectpath.Object(s.n.exported, objectpath.Path(f.Path))
 				if err != nil {
 					// The object does not appear in the package's API.
 					continue
@@ -111,20 +112,26 @@ func visibleFacts(pkg *types.Package, facts map[factKey]analysis.Fact, enc *obje
 func (n *node) saveSummary() {
 	sum := summary{Facts: map[string][]byte{}}
 	if n.imported {
-		if err := n.summarize(&sum); err != nil {
+		var err error
+		n.track("summarize", func() { err = n.summarize(&sum) })
+		if err != nil {
 			// Importers may see any change of the package. Leave the summary
-			// out of the cache, which needs all facts.
+			// out of the cache, which needs all facts. This run has them.
+			n.incomplete = true
 			n.e.log.Warnf("Failed to summarize %s: %s", n.pkg.PkgPath, err)
 			n.output = n.key
+			n.summary.Parts = map[string]cache.Digest{"unknown": n.key}
 			return
 		}
 		n.saveTypes()
 	}
 	n.summary, n.output = sum, sum.Output
 
-	if err := n.e.cache.PutGob(n.subkey(n.summaryKind()), sum); err != nil {
-		n.e.log.Warnf("Failed to save summary of %s: %s", n.pkg.PkgPath, err)
-	}
+	n.track("write cache", func() {
+		if err := n.e.cache.PutGob(n.subkey(n.summaryKind()), sum); err != nil {
+			n.e.log.Warnf("Failed to save summary of %s: %s", n.pkg.PkgPath, err)
+		}
+	})
 }
 
 func (n *node) summarize(sum *summary) error {
@@ -143,59 +150,90 @@ func (n *node) summarize(sum *summary) error {
 		}
 		sum.Facts[a.Name] = buf.Bytes()
 	}
-	output, err := n.digest(enc, nil)
-	if err != nil {
+	sum.Interfaces = n.interfaceNames
+	var err error
+	if n.e.records && n.inMainModule() {
+		if sum.Decls, err = n.describe(enc, true); err != nil {
+			return err
+		}
+		sum.Package = sum.Decls.Package
+	}
+	if sum.Parts, err = n.digest(enc, nil); err != nil {
 		return err
 	}
-	sum.Output, sum.Base = output, output
+	if sum.Output, err = joinParts(sum.Parts); err != nil {
+		return err
+	}
+	sum.Base = sum.Output
 
-	if n.plain == nil || n.sameSrc || n.plain.err != nil {
+	if n.plain == nil || n.sameSrc {
+		return nil
+	}
+	// Both are analyzed at the same time, so the plain package may not be done.
+	// It needs a slot to finish. Give this one back meanwhile.
+	<-n.e.pkgSlot
+	<-n.plain.digested
+	n.e.pkgSlot <- struct{}{}
+	if n.plain.err != nil || n.plain.incomplete {
 		return nil
 	}
 	keep := make(map[string]bool, len(n.plain.summary.Names))
 	for _, name := range n.plain.summary.Names {
 		keep[name] = true
 	}
-	sum.Base, err = n.digest(enc, keep)
+	base, err := n.digest(enc, keep)
+	if err != nil {
+		return err
+	}
+	sum.Base, err = joinParts(base)
 	return err
 }
 
-// digest hashes what importers can observe of the package-level names, or of
-// all names if names is nil.
-func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (cache.Digest, error) {
+func joinParts(parts map[string]cache.Digest) (cache.Digest, error) {
 	h, err := cache.NewDigest("output")
 	if err != nil {
 		return cache.Digest{}, err
 	}
-	// Export a package that holds just these declarations, without a file set:
-	// moving a declaration does not change what importers see.
-	scope := n.pkg.Types.Scope()
-	pkg := types.NewPackage(n.pkg.PkgPath, n.pkg.Name)
-	for _, name := range scope.Names() {
-		if obj := scope.Lookup(name); obj.Exported() && (names == nil || names[name]) {
-			pkg.Scope().Insert(obj)
-		}
-	}
-	if err := writeExport(h, token.NewFileSet(), pkg); err != nil {
-		return cache.Digest{}, err
-	}
-	for _, a := range n.factAnalyzers() {
-		fmt.Fprintf(h, "facts %s\n", a.Name)
-		for _, f := range visibleFacts(n.pkg.Types, n.facts[a].facts(), enc, names) {
-			fmt.Fprintf(h, "fact %q %T ", f.Path, f.Fact)
-			if err := hashFact(h, f.Fact); err != nil {
-				return cache.Digest{}, err
-			}
-		}
+	for _, name := range slices.Sorted(maps.Keys(parts)) {
+		fmt.Fprintf(h, "%s %x\n", name, parts[name])
 	}
 	return h.Sum(), nil
 }
 
-func (n *node) saveTypes() {
+// digest hashes what importers can observe of the package-level names, or of
+// all names if names is nil. The API and the facts of each analyzer are apart,
+// so statistics can tell which one changed.
+func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[string]cache.Digest, error) {
+	parts := map[string]cache.Digest{}
+	api, err := n.describe(enc, false)
+	if err != nil {
+		return nil, err
+	}
+	parts["api"] = api.digest(names)
+	for _, a := range n.factAnalyzers() {
+		h, err := cache.NewDigest("facts")
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range visibleFacts(n.pkg.Types, n.facts[a].facts(), enc, names) {
+			fmt.Fprintf(h, "fact %q %T ", f.Path, f.Fact)
+			if err := hashFact(h, f.Fact); err != nil {
+				return nil, err
+			}
+		}
+		parts["facts "+a.Name] = h.Sum()
+	}
+	return parts, nil
+}
+
+func (n *node) saveTypes() { n.track("write types", n.writeTypes) }
+
+func (n *node) writeTypes() {
 	var buf bytes.Buffer
 	if err := writeExport(&buf, n.pkg.Fset, n.pkg.Types); err != nil {
 		return // importers load the declarations
 	}
+	n.typesBlob = buf.Bytes()
 	if err := n.e.cache.PutBlob(n.subkey("types"), buf.Bytes()); err != nil {
 		n.e.log.Warnf("Failed to save types of %s: %s", n.pkg.PkgPath, err)
 	}
@@ -236,7 +274,7 @@ func exportedFrom(obj types.Object, pkg *types.Package) bool {
 // indirect importer sees no facts about functions and variables.
 func (n *node) visible(obj types.Object, d *node) bool {
 	if slices.Contains(n.direct, d) {
-		return exportedFrom(obj, d.pkg.Types)
+		return exportedFrom(obj, d.exported)
 	}
 	return n.closure.has(d.index) && exportedFrom(obj, nil)
 }
@@ -328,7 +366,11 @@ func (act *action) allPackageFacts() []analysis.PackageFact {
 	var facts []analysis.PackageFact
 	act.eachFact(func(d *node, k factKey, fact analysis.Fact) {
 		if k.obj == nil {
-			facts = append(facts, analysis.PackageFact{Package: d.pkg.Types, Fact: fact})
+			pkg := d.exported
+			if d == act.n {
+				pkg = d.pkg.Types
+			}
+			facts = append(facts, analysis.PackageFact{Package: pkg, Fact: fact})
 		}
 	})
 	return facts

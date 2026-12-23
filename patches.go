@@ -41,17 +41,17 @@ var edits = map[string][]edit{
 		{
 			"pkg/commands/run.go",
 			"func (c *runCommand) execute(_ *cobra.Command, _ []string) {\n",
-			"func (c *runCommand) execute(_ *cobra.Command, _ []string) {\n	tuneGC()\n\n",
+			"func (c *runCommand) execute(_ *cobra.Command, _ []string) {\n	tuneGC()\n	defer c.writeStats()\n\n",
 		},
 		{
 			"pkg/commands/root.go",
 			"		newRunCommand(log, info).cmd,\n",
-			"		newRunCommand(log, info).cmd,\n		newPlatformsCommand(),\n",
+			"		newRunCommand(log, info).cmd,\n		newPlatformsCommand(),\n		newStatsCommand(),\n",
 		},
 		{
 			"pkg/lint/package.go",
 			"	loadMode := findLoadMode(linters)\n",
-			"	loadMode := findLoadMode(linters)\n	baseFiles := l.startBaseFiles(ctx)\n",
+			"	loadMode := findLoadMode(linters)\n	defer trackLoad()()\n	baseFiles := l.startBaseFiles(ctx)\n",
 		},
 		{
 			"pkg/lint/package.go",
@@ -90,6 +90,53 @@ var edits = map[string][]edit{
 			"diff output %q: %w\", formatter.Name(), patch, err)\n					}\n				}\n",
 			"diff output %q: %w\", formatter.Name(), patch, err)\n					}\n				} else {\n					clean.Save()\n				}\n",
 		},
+		{
+			"pkg/lint/lintersdb/builder_plugin_module.go",
+			"		customLinter := goanalysis.NewLinter(",
+			"		goanalysis.MarkPlugin(newPlugin, analyzers)\n		customLinter := goanalysis.NewLinter(",
+		},
+		{
+			"pkg/lint/lintersdb/builder_plugin_go.go",
+			"	customLinter := goanalysis.NewLinter(",
+			"	goanalysis.MarkPlugin(nil, analyzers)\n	customLinter := goanalysis.NewLinter(",
+		},
+		{
+			// Collect the files, then format them in parallel.
+			"pkg/goformat/runner.go",
+			"	return filepath.Walk(root, func(path string, f fs.FileInfo, err error) error {\n",
+			"	var files []string\n	err := filepath.Walk(root, func(path string, f fs.FileInfo, err error) error {\n",
+		},
+		{
+			"pkg/goformat/runner.go",
+			`		//nolint:gosec // See explanation below.
+		// ` + "`path` contains the `root` but when using `r, err := os.OpenRoot(root)`, this part is not inside the file tree of `r`." + `
+		// ` + "`filepath.Rel()` can be used but it seems overkill in the context and doesn't work well with a file." + `
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = in.Close() }()
+
+		return c.process(path, stdout, in)
+	})
+}
+`,
+			`		files = append(files, path)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return c.processFiles(files, stdout)
+}
+`,
+		},
+		{"pkg/goformat/runner.go", "	return os.WriteFile(path, output, perms)\n", "	return writeFile(stdout, path, output, perms)\n"},
+		{"pkg/goformat/runner.go", "	exitCode int\n", "	exitCode atomic.Int32\n"},
+		{"pkg/goformat/runner.go", "		c.exitCode = 1\n", "		c.exitCode.Store(1)\n"},
+		{"pkg/goformat/runner.go", "	return c.exitCode\n", "	return int(c.exitCode.Load())\n"},
+		{"pkg/goformat/runner.go", "	\"strings\"\n\n	\"github.com/alecthomas", "	\"strings\"\n	\"sync/atomic\"\n\n	\"github.com/alecthomas"},
 		{
 			"pkg/golinters/revive/revive.go",
 			"		WithContextSetter(func(lintCtx *linter.Context) {\n",
