@@ -430,3 +430,43 @@ linters:
 	m.write(files)
 	assert.Empty(t, m.lint().findings)
 }
+
+func TestFormatReportsFilesInOrder(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{}
+	var want []string
+	for i := range 300 {
+		name := fmt.Sprintf("p/f%03d.go", i)
+		files[name] = "package p\n"
+		if i%3 == 0 {
+			files[name] = "package p\n\nvar  x" + fmt.Sprint(i) + " = 1\n"
+			want = append(want, "diff "+name+".orig "+name)
+		}
+	}
+	m := newModule(t, files)
+	format := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(t.Context(), binary, append([]string{"fmt"}, args...)...)
+		cmd.Dir = m.dir
+		out, err := cmd.Output()
+		return string(out), err
+	}
+
+	out, err := format("--diff", "./...")
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	require.True(t, ok, "fmt --diff found no differences: %v", err)
+	assert.Equal(t, 1, exit.ExitCode())
+	assert.Equal(t, want, regexp.MustCompile(`(?m)^diff .*$`).FindAllString(out, -1))
+
+	_, err = format("./...")
+	require.NoError(t, err)
+	out, err = format("--diff", "./...")
+	require.NoError(t, err)
+	assert.Empty(t, out)
+
+	// A file that does not parse stops the run after the files before it.
+	m.write(map[string]string{"p/f150.go": "not go\n", "p/f003.go": "package p\n\nvar  y = 1\n", "p/f200.go": "package p\n\nvar  z = 1\n"})
+	out, err = format("--diff", "./...")
+	require.Error(t, err)
+	assert.Contains(t, out, "f003.go")
+	assert.NotContains(t, out, "f200.go")
+}
