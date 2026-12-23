@@ -434,11 +434,14 @@ linters:
 	assert.Empty(t, m.lint().findings)
 }
 
+// fewFilesAtOnce limits fmt to 16 files in flight, fewer than the tests have.
+const fewFilesAtOnce = "GOMAXPROCS=2"
+
 func TestFormatReportsFilesInOrder(t *testing.T) {
 	t.Parallel()
 	files := map[string]string{}
 	var want []string
-	for i := range 300 {
+	for i := range 24 {
 		name := fmt.Sprintf("p/f%03d.go", i)
 		files[name] = "package p\n"
 		if i%3 == 0 {
@@ -450,6 +453,7 @@ func TestFormatReportsFilesInOrder(t *testing.T) {
 	format := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(t.Context(), binary, append([]string{"fmt"}, args...)...)
 		cmd.Dir = m.dir
+		cmd.Env = append(os.Environ(), fewFilesAtOnce)
 		out, err := cmd.Output()
 		return string(out), err
 	}
@@ -467,11 +471,11 @@ func TestFormatReportsFilesInOrder(t *testing.T) {
 	assert.Empty(t, out)
 
 	// A file that does not parse stops the run after the files before it.
-	m.write(map[string]string{"p/f150.go": "not go\n", "p/f003.go": "package p\n\nvar  y = 1\n", "p/f200.go": "package p\n\nvar  z = 1\n"})
+	m.write(map[string]string{"p/f012.go": "not go\n", "p/f003.go": "package p\n\nvar  y = 1\n", "p/f020.go": "package p\n\nvar  z = 1\n"})
 	out, err = format("--diff", "./...")
 	require.Error(t, err)
 	assert.Contains(t, out, "f003.go")
-	assert.NotContains(t, out, "f200.go")
+	assert.NotContains(t, out, "f020.go")
 }
 
 // c does not call Frobnicate, but the method decides what its type switch and
@@ -603,12 +607,13 @@ func TestFormatStopsAtTheFirstBadFile(t *testing.T) {
 	t.Parallel()
 	const untidy = "package p\n\nvar  x = 1\n"
 	files := map[string]string{"p/f000.go": untidy, "p/f001.go": "not go\n"}
-	for i := 2; i < 400; i++ {
+	for i := 2; i < 24; i++ {
 		files[fmt.Sprintf("p/f%03d.go", i)] = untidy
 	}
 	m := newModule(t, files)
 	cmd := exec.CommandContext(t.Context(), binary, "fmt", "./...")
 	cmd.Dir = m.dir
+	cmd.Env = append(os.Environ(), fewFilesAtOnce)
 	require.Error(t, cmd.Run())
 
 	for name, before := range files {
