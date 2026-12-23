@@ -178,7 +178,8 @@ type Embeds struct{ T }
 }
 
 // Package d uses a few declarations of another module, dep. It also uses a package
-// that a linter names, and so does e. Each edit is to another module.
+// that a linter names, and so does e. Package f only imports dep. Each edit is to
+// another module.
 func TestUsesOfOtherModules(t *testing.T) {
 	const testify = "github.com/stretchr/testify"
 	files := map[string]string{
@@ -191,6 +192,7 @@ func TestUsesOfOtherModules(t *testing.T) {
 		"dep/inner/inner.go":       "package inner\n\n// Part is a part of dep.T.\ntype Part struct{ N int }\n",
 		"dep/other/other.go":       "package other\n\n// F is not used yet.\nfunc F() {}\n",
 		"e/e.go":                   "package e\n\nimport \"github.com/stretchr/testify/assert\"\n\n// Seen is a set.\nvar Seen = map[assert.Holder]bool{}\n",
+		"f/f.go":                   "package f\n\nimport _ \"example.com/dep\"\n",
 		"dep/dep.go": `// Package dep is a dependency.
 package dep
 

@@ -570,9 +570,9 @@ func (n *node) scanSource() (identifiers, interfaces []string) {
 	return slices.Sorted(maps.Keys(ids)), slices.Sorted(maps.Keys(methods))
 }
 
-// findUses returns the declarations of the main module that an analyzed
-// package reaches.
-func (n *node) findUses(identifiers []string) []use {
+// findUses returns the declarations of tracked packages that an analyzed package
+// reaches. It is not ok if records cannot describe them.
+func (n *node) findUses(identifiers []string) (uses []use, ok bool) {
 	visible := n.methodsVisible(identifiers)
 	reached := map[[2]string]reach{}
 	// visit records a declaration and reports whether its package is tracked.
@@ -666,22 +666,20 @@ func (n *node) findUses(identifiers []string) []use {
 	}
 
 	current := n.trackedPackages()
-	var uses []use
 	for k, how := range reached {
 		if k[1] != "" && reached[[2]string{k[0], ""}] != unreached {
 			continue
 		}
 		u := use{Path: k[0], Name: k[1], Private: how >= direct}
-		var ok bool
 		if u.Digest, ok = n.digestUse(current, u, visible); !ok {
-			return nil // a variant of the package, which records do not cover
+			return nil, false // a variant of the package, which records do not cover
 		}
 		uses = append(uses, u)
 	}
 	slices.SortFunc(uses, func(a, b use) int {
 		return strings.Compare(a.Path+" "+a.Name, b.Path+" "+b.Name)
 	})
-	return uses
+	return uses, true
 }
 
 // hasExternalExamples reports whether the package is an external test with
@@ -860,8 +858,8 @@ func (n *node) rememberUses() {
 	if !n.recordsUsable() {
 		return
 	}
-	uses := n.findUses(n.identifiers)
-	if uses == nil && slices.ContainsFunc(n.direct, func(d *node) bool { return d.tracked }) {
+	uses, ok := n.findUses(n.identifiers)
+	if !ok {
 		return
 	}
 	n.uses, n.usesOutside, n.usesKnown = uses, n.outside(), true
