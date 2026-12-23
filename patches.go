@@ -155,6 +155,59 @@ var NewImporter = importer.Default
 		},
 		{"lint/package.go", "Importer: importer.Default(),", "Importer: NewImporter(),"},
 	},
+	"github.com/ashanbrown/forbidigo/v2": {
+		{
+			// Most expressions are a name, or two names around a dot. The printer
+			// is needed only if a selector continues on another line.
+			"forbidigo/forbidigo.go",
+			"	buf := new(bytes.Buffer)\n	if err := printer.Fprint(buf, v.runConfig.Fset, node); err != nil {\n",
+			`	switch n := node.(type) {
+	case *ast.Ident:
+		return n.Name
+	case *ast.SelectorExpr:
+		if x, ok := n.X.(*ast.Ident); ok && n.Sel.Pos() == x.End()+1 {
+			return x.Name + "." + n.Sel.Name
+		}
+	}
+	buf := new(bytes.Buffer)
+	if err := printer.Fprint(buf, v.runConfig.Fset, node); err != nil {
+`,
+		},
+		{
+			// Only debug output needs the position of every expression.
+			"forbidigo/forbidigo.go",
+			"type visitor struct {\n",
+			`type lazyPosition struct {
+	fset *token.FileSet
+	pos  token.Pos
+}
+
+func (p lazyPosition) String() string { return p.fset.Position(p.pos).String() }
+
+type visitor struct {
+`,
+		},
+		{
+			"forbidigo/forbidigo.go",
+			"match %v, package %q\", v.runConfig.Fset.Position(node.Pos()),",
+			"match %v, package %q\", lazyPosition{v.runConfig.Fset, node.Pos()},",
+		},
+		{
+			"forbidigo/forbidigo.go",
+			"	location := v.runConfig.Fset.Position(node.Pos())\n",
+			"	location := lazyPosition{v.runConfig.Fset, node.Pos()}\n",
+		},
+		{"forbidigo/forbidigo.go", "selectorText, typeAndValue.Type.String(), srcText", "selectorText, typeAndValue.Type, srcText"},
+		{"forbidigo/forbidigo.go", "selectorText, object.Type().String(), srcText", "selectorText, object.Type(), srcText"},
+	},
+	"github.com/sanposhiho/wastedassign/v2": {
+		{
+			// The instructions left after removing all visited ones are the rest.
+			"wastedassign.go",
+			"			for _, ist := range bl.Instrs {\n				blCopy.Instrs = rmInstrFromInstrs(blCopy.Instrs, ist)\n",
+			"			for i, ist := range bl.Instrs {\n				blCopy.Instrs = bl.Instrs[i+1:]\n",
+		},
+	},
 	"honnef.co/go/tools": {
 		{
 			"unused/unused.go",
