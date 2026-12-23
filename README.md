@@ -100,8 +100,8 @@ a share of CI runs, with the cache that other runs left.
 
 ## Changing it
 
-`_overlay` holds new and replaced golangci-lint files, and `patches.go` holds
-small edits to existing files. Each edit must match exactly once, so an upstream
+`_overlay` holds new and replaced golangci-lint files, `_gosec` holds new files
+for gosec, and `patches.go` holds small edits to existing files. Each edit must match exactly once, so an upstream
 change fails the build. To work on the engine with an editor, write out the
 patched tree:
 

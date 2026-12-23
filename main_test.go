@@ -786,16 +786,28 @@ func TestFailedCacheWritesDoNotLoseFindings(t *testing.T) {
 	}
 }
 
-// The tests in _overlay compile only inside the patched tree.
+// The tests in _overlay and _gosec compile only inside the patched trees.
 func TestOverlay(t *testing.T) {
 	t.Parallel()
 	if source == "" {
 		t.Skip("FASTGCL_BINARY comes without its source tree")
 	}
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-run", "HashFact|PluginAnalyzers", "./pkg/goanalysis")
-	cmd.Dir = source
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
-	assert.NotContains(t, string(out), "no tests to run")
+	run := func(t *testing.T, dir string, args ...string) string {
+		cmd := exec.CommandContext(t.Context(), "go", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return string(out)
+	}
+	for name, test := range map[string]struct{ module, tests, pkg string }{
+		"engine": {golangciModule, "HashFact|PluginAnalyzers", "./pkg/goanalysis"},
+		"gosec":  {gosecModule, "SameCallGraph", "./internal/ssautil"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := strings.TrimSpace(run(t, source, "list", "-m", "-f", "{{.Dir}}", test.module))
+			assert.NotContains(t, run(t, dir, "test", "-run", test.tests, test.pkg), "no tests to run")
+		})
+	}
 }
