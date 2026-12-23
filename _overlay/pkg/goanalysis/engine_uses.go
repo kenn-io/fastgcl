@@ -126,8 +126,6 @@ func (e *engine) canUseRecords() bool {
 
 func (n *node) inMainModule() bool { return n.pkg.Module != nil && n.pkg.Module.Main }
 
-func qualified(p *types.Package) string { return p.Path() }
-
 var methodPath = regexp.MustCompile(`^([^.]+)\.M(\d+)(.*)$`)
 
 // describe computes the digests of the declarations of an analyzed package.
@@ -149,7 +147,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 		}
 		switch obj := obj.(type) {
 		case *types.Const:
-			fmt.Fprintf(b, "%s = %s", types.TypeString(obj.Type(), qualified), obj.Val().ExactString())
+			fmt.Fprintf(b, "%s = %s", typeIdentity(obj.Type()), obj.Val().ExactString())
 		case *types.TypeName:
 			describeType(b, obj)
 			named, ok := obj.Type().(*types.Named)
@@ -159,14 +157,14 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 			methods[name] = map[string]*bytes.Buffer{}
 			for m := range named.Methods() {
 				mb := &bytes.Buffer{}
-				fmt.Fprintf(mb, "%s %s", types.TypeString(m.Signature().Recv().Type(), qualified), types.TypeString(m.Type(), qualified))
+				fmt.Fprintf(mb, "%s %s", typeIdentity(m.Signature().Recv().Type()), typeIdentity(m.Type()))
 				if hasLocalType(m.Type()) {
 					fmt.Fprintf(mb, " local %x", n.key)
 				}
 				methods[name][m.Name()] = mb
 			}
 		default:
-			b.WriteString(types.TypeString(obj.Type(), qualified))
+			b.WriteString(typeIdentity(obj.Type()))
 		}
 	}
 	// The constants of a type are its enumeration.
@@ -261,21 +259,21 @@ func (n *node) reachableNames() []string {
 func describeType(b *bytes.Buffer, obj *types.TypeName) {
 	params := func(list *types.TypeParamList) {
 		for p := range list.TypeParams() {
-			fmt.Fprintf(b, "[%s %s]", p.Obj().Name(), types.TypeString(p.Constraint(), qualified))
+			fmt.Fprintf(b, "[%s %s]", p.Obj().Name(), typeIdentity(p.Constraint()))
 		}
 	}
 	switch t := obj.Type().(type) {
 	case *types.Alias:
 		params(t.TypeParams())
-		fmt.Fprintf(b, "= %s", types.TypeString(t.Rhs(), qualified))
+		fmt.Fprintf(b, "= %s", typeIdentity(t.Rhs()))
 	case *types.Named:
 		params(t.TypeParams())
-		b.WriteString(types.TypeString(t.Underlying(), qualified))
+		b.WriteString(typeIdentity(t.Underlying()))
 		if hasLocalType(t.Underlying()) {
 			fmt.Fprintf(b, " local")
 		}
 	default:
-		b.WriteString(types.TypeString(t, qualified))
+		b.WriteString(typeIdentity(t))
 	}
 }
 
