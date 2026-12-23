@@ -44,15 +44,16 @@ custom-gcl platforms --goos linux,windows,darwin -- ./...
 ```
 
 The first system is linted completely. On the others, a package is linted if its
-files differ, or the files of a package in the main module that it imports,
-directly or not. All other packages, tests included, are type checked. The exit
-code is the highest of all systems. Arguments after `--` go to `run`.
+files differ, or the files of a package that it imports, directly or not, from the
+main module or a module that a local directory replaces. All other packages, tests
+included, are type checked. The exit code is the highest of all systems. Arguments
+after `--` go to `run`.
 
 Each system writes its own report files: `report.json` becomes
 `report.linux.json`, `report.windows.json` and so on.
 
-A finding can also differ because the standard library or another module differs
-by system. `platforms` misses it in a package that is only type checked. To be
+A finding can also differ because the standard library or a downloaded module
+differs by system. `platforms` misses it in a package that is only type checked. To be
 sure, run the linter once per system with `GOOS` set.
 
 Type checking finds code that does not build on a system. It does not run the

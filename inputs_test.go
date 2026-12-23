@@ -311,6 +311,23 @@ func TestPlatformsFollowImportsThroughOtherModules(t *testing.T) {
 	assert.Contains(t, out, "q.go:7")
 }
 
+// A module that a local directory replaces counts like the main module.
+func TestPlatformsCompareLocalReplacements(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml":      enable("errcheck"),
+		"go.mod":             "module example.com/m\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n\nreplace example.com/dep => ./dep\n",
+		"dep/go.mod":         "module example.com/dep\n\ngo 1.27\n",
+		"dep/dep.go":         "// Package dep varies.\npackage dep\n",
+		"dep/dep_linux.go":   "package dep\n\n// Do does it.\nfunc Do() {}\n",
+		"dep/dep_windows.go": "package dep\n\n// Do does it.\nfunc Do() error { return nil }\n",
+		"q/q.go":             "// Package q imports dep.\npackage q\n\nimport \"example.com/dep\"\n\n// Use uses it.\nfunc Use() { dep.Do() }\n",
+	})
+	out, code := m.platforms()
+	assert.Equal(t, 1, code, out)
+	assert.Contains(t, out, "q.go:7")
+}
+
 // Imports that the arguments do not name are compared too.
 func TestPlatformsOnSomePackages(t *testing.T) {
 	t.Parallel()

@@ -33,12 +33,23 @@ func isTestMain(pkg *packages.Package) bool {
 	return pkg.Name == "main" && strings.HasSuffix(pkg.PkgPath, ".test")
 }
 
+// isLocal reports whether pkg belongs to the main module or to one that a local
+// directory replaces. Its source can change without a new version.
+func isLocal(pkg *packages.Package) bool {
+	m := pkg.Module
+	return m != nil && (m.Main || m.Replace != nil && m.Replace.Version == "")
+}
+
 // filesByDir returns the Go files of each package directory, tests included. It
-// covers pkgs and all that they import in the main module.
+// covers pkgs, wherever they come from, and all local packages that they import.
 func filesByDir(pkgs []*packages.Package) map[string]string {
+	requested := map[*packages.Package]bool{}
+	for _, pkg := range pkgs {
+		requested[pkg] = true
+	}
 	names := map[string]map[string]bool{}
 	for pkg := range packages.Postorder(pkgs) {
-		if isTestMain(pkg) || pkg.Module == nil || !pkg.Module.Main {
+		if isTestMain(pkg) || !requested[pkg] && !isLocal(pkg) {
 			continue
 		}
 		for _, f := range pkg.GoFiles {
@@ -95,8 +106,8 @@ func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (map[string]s
 
 // splitPlatform returns the packages to lint and marks the others for type
 // checking only. A package is linted if its files differ from those on the base
-// system, or those of anything in the main module that it imports, directly or
-// through any other package.
+// system, or those of any local package that it imports, directly or through any
+// other package.
 func (l *PackageLoader) splitPlatform(pkgs []*packages.Package, base map[string]string) []*packages.Package {
 	files := filesByDir(pkgs)
 	differs := map[*packages.Package]bool{}
