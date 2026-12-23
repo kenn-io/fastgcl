@@ -143,6 +143,55 @@ var edits = map[string][]edit{
 			"		WithContextSetter(func(lintCtx *linter.Context) {\n			lint.NewImporter = goanalysis.StdImporter\n\n",
 		},
 	},
+	"codeberg.org/polyfloyd/go-errorlint": {
+		{
+			// Few expressions are calls of fmt.Errorf, and naming a type is slow.
+			"errorlint/lint.go",
+			`		if t.Type.String() != "error" {
+			continue
+		}
+		call, ok := isFmtErrorfCallExpr(info, expr)
+		if !ok {
+			continue
+		}
+`,
+			`		call, ok := isFmtErrorfCallExpr(info, expr)
+		if !ok {
+			continue
+		}
+		if t.Type.String() != "error" {
+			continue
+		}
+`,
+		},
+		{"errorlint/analysis.go", "	nodeParent := map[ast.Node]ast.Node{}\n", "	nodeParent := make(map[ast.Node]ast.Node, 2*len(pass.TypesInfo.Types))\n"},
+	},
+	"github.com/ccojocar/zxcvbn-go": {
+		{
+			// The keyboard is the same for every password.
+			"entropy/entropyCalculator.go",
+			"		s = float64(len(adjacency.BuildQwerty().Graph))\n		d = adjacency.BuildQwerty().CalculateAvgDegree()\n",
+			"		s, d = qwertyKeys, qwertyDegree\n",
+		},
+		{
+			"entropy/entropyCalculator.go",
+			"func SpatialEntropy(match match.Match, turns int, shiftCount int) float64 {\n",
+			`func SpatialEntropy(match match.Match, turns int, shiftCount int) float64 {
+	qwertyKeys, qwertyDegree := qwerty()
+`,
+		},
+		{
+			"entropy/entropyCalculator.go",
+			"// RepeatEntropy calculates",
+			`var qwerty = sync.OnceValues(func() (keys, degree float64) {
+	g := adjacency.BuildQwerty()
+	return float64(len(g.Graph)), g.CalculateAvgDegree()
+})
+
+// RepeatEntropy calculates`,
+		},
+		{"entropy/entropyCalculator.go", "import (\n", "import (\n	\"sync\"\n"},
+	},
 	"github.com/mgechev/revive": {
 		{
 			"lint/package.go",
@@ -156,6 +205,38 @@ var NewImporter = importer.Default
 		{"lint/package.go", "Importer: importer.Default(),", "Importer: NewImporter(),"},
 	},
 	"honnef.co/go/tools": {
+		{
+			// All patterns need an argument that calls fmt.Sprintf.
+			"simple/s1038/s1038.go",
+			"	fn := func(node ast.Node) {\n		fmtPrintf(node)\n",
+			`	fn := func(node ast.Node) {
+		if !slices.ContainsFunc(node.(*ast.CallExpr).Args, callsSprintf) {
+			return
+		}
+		fmtPrintf(node)
+`,
+		},
+		{
+			"simple/s1038/s1038.go",
+			"func run(pass *analysis.Pass) (any, error) {\n",
+			`func callsSprintf(arg ast.Expr) bool {
+	call, ok := ast.Unparen(arg).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		return fun.Name == "Sprintf"
+	case *ast.SelectorExpr:
+		return fun.Sel.Name == "Sprintf"
+	}
+	return false
+}
+
+func run(pass *analysis.Pass) (any, error) {
+`,
+		},
+		{"simple/s1038/s1038.go", "import (\n", "import (\n	\"slices\"\n"},
 		{
 			"unused/unused.go",
 			"	objects map[types.Object]NodeID\n",
