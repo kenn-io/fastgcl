@@ -41,8 +41,12 @@ func (f *privateFact) GobDecode(data []byte) error {
 
 func TestHashFactCoversNestedPrivateFields(t *testing.T) {
 	hash := func(f *privateFact) string {
+		data, err := f.GobEncode()
+		require.NoError(t, err)
+		var decoded privateFact
+		require.NoError(t, decoded.GobDecode(data))
 		var b bytes.Buffer
-		require.NoError(t, hashFact(&b, f))
+		require.NoError(t, hashFact(&b, &decoded))
 		return b.String()
 	}
 	open, closed := nestedState{}, nestedState{closes: true}
