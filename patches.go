@@ -122,6 +122,7 @@ var edits = map[string][]edit{
 }
 `,
 		},
+		{"pkg/goformat/runner.go", "	return os.WriteFile(path, output, perms)\n", "	return writeFile(stdout, path, output, perms)\n"},
 		{"pkg/goformat/runner.go", "	exitCode int\n", "	exitCode atomic.Int32\n"},
 		{"pkg/goformat/runner.go", "		c.exitCode = 1\n", "		c.exitCode.Store(1)\n"},
 		{"pkg/goformat/runner.go", "	return c.exitCode\n", "	return int(c.exitCode.Load())\n"},

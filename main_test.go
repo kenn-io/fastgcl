@@ -546,3 +546,78 @@ func TestUnusedImportChangesReachImporterOfImporter(t *testing.T) {
 	m.write(edited(files, "a/a.go", "\tTwo\n", "\tTwo\n\tThree\n"))
 	assert.Equal(t, []string{"example.com/m/a", "example.com/m/b", "example.com/m/c"}, m.lint().analyzed)
 }
+
+// Two packages can declare types that print the same but differ, because an
+// unexported field or method belongs to the package that declares it.
+func TestUnexportedMembersBelongToTheirPackage(t *testing.T) {
+	t.Parallel()
+	for name, decl := range map[string]string{
+		"field":            "struct{ hidden int }",
+		"interface method": "interface{ hidden() }",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			source := func(pkg string) string {
+				return "// Package " + pkg + " has a value.\npackage " + pkg + "\n\n// X is a value.\nvar X " + decl + "\n"
+			}
+			files := map[string]string{
+				"a/a.go": source("a"),
+				"b/b.go": source("b"),
+				"c/c.go": `// Package c picks a value.
+package c
+
+import (
+	"example.com/m/a"
+	"example.com/m/b"
+)
+
+// Both keeps both imports in use.
+var Both = []any{a.X, b.X}
+
+// V is the value.
+var V = a.X
+`,
+				"d/d.go": `// Package d needs the value of a.
+package d
+
+import (
+	"example.com/m/a"
+	"example.com/m/c"
+)
+
+// Set stores the value.
+func Set() { a.X = c.V }
+`,
+			}
+			m := newModule(t, files)
+			require.Empty(t, m.lint().findings)
+			m.write(edited(files, "c/c.go", "V = a.X", "V = b.X"))
+			m.lint().requireFinding(t, "d.go", "typecheck")
+		})
+	}
+}
+
+// A run that fails must leave the files after the bad one alone, as a run that
+// formats one file at a time does.
+func TestFormatStopsAtTheFirstBadFile(t *testing.T) {
+	t.Parallel()
+	const untidy = "package p\n\nvar  x = 1\n"
+	files := map[string]string{"p/f000.go": untidy, "p/f001.go": "not go\n"}
+	for i := 2; i < 400; i++ {
+		files[fmt.Sprintf("p/f%03d.go", i)] = untidy
+	}
+	m := newModule(t, files)
+	cmd := exec.CommandContext(t.Context(), binary, "fmt", "./...")
+	cmd.Dir = m.dir
+	require.Error(t, cmd.Run())
+
+	for name, before := range files {
+		after, err := os.ReadFile(filepath.Join(m.dir, name))
+		require.NoError(t, err)
+		if name == "p/f000.go" {
+			assert.Equal(t, "package p\n\nvar x = 1\n", string(after))
+			continue
+		}
+		assert.Equal(t, before, string(after), name)
+	}
+}
