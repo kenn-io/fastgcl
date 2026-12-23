@@ -84,7 +84,7 @@ a share of CI runs, with the cache that other runs left.
   column in the first run and column 1 in later ones.
 - When a package does not type check, golangci-lint cancels the other packages.
   fastgcl lints them and reports both.
-- NilAway, `gochecksumtype` and plugins not listed in `auditedPlugins`
+- NilAway and plugins not listed in `auditedPlugins`
   (`plugins.go`) can look at declarations that a package does not use. When one of
   them is enabled, any change to an import's API or facts lints the package
   again. `contextcheck` has nearly the same effect. Run NilAway in a separate

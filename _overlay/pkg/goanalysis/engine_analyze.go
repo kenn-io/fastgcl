@@ -279,6 +279,9 @@ func (n *node) ensureTypes() error {
 func (n *node) readTypes() bool {
 	raw := n.typesBlob
 	n.typesBlob = nil
+	if n.declaresSumType() {
+		return false
+	}
 	if raw == nil {
 		var err error
 		if raw, err = n.e.cache.GetBlob(n.subkey("types")); err != nil {
