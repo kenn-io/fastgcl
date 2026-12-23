@@ -80,6 +80,9 @@ func (n *node) analyze(factsDone func()) {
 	if n.err != nil {
 		return
 	}
+	if n.e.loadMode >= LoadModeTypesInfo {
+		n.identifiers, n.interfaceNames = n.scanSource()
+	}
 
 	actions := map[*analysis.Analyzer]*action{}
 	var all []*action

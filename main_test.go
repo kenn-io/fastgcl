@@ -207,12 +207,15 @@ func TestIncrementalRunsMatchColdRuns(t *testing.T) {
 		{"function body", [3]string{"a/a.go", "return 1", "return 2"}, []string{a}, nil},
 		{"moved declarations", [3]string{"a/a.go", "// T is", "\n\n// T is"}, []string{a}, nil},
 		{"unexported declaration", [3]string{"a/a.go", "func helper", "func extra() {}\n\nfunc helper"}, []string{a}, []string{"a.go", "unused", "extra"}},
-		{"exported declaration", [3]string{"a/a.go", "// Get", "// New is new.\nfunc New() {}\n\n// Get"}, []string{a, b, c}, nil},
-		{"result added", [3]string{"a/a.go", "func Do() {}", "func Do() error { return nil }"}, []string{a, b, c}, []string{"b.go", "errcheck"}},
+		{"exported declaration", [3]string{"a/a.go", "// Get", "// New is new.\nfunc New() {}\n\n// Get"}, []string{a}, nil},
+		{"result added", [3]string{"a/a.go", "func Do() {}", "func Do() error { return nil }"}, []string{a, b}, []string{"b.go", "errcheck"}},
 		{"field type reaches indirect importer", [3]string{"a/a.go", "struct{ N int }", "struct{ N, M int }"}, []string{a, b, c}, nil},
+		// Both importers reach T, but do not mention this method.
+		{"method nobody mentions", [3]string{"a/a.go", "// Get", "// Frobnicate it.\nfunc (T) Frobnicate() {}\n\n// Get"}, []string{a}, nil},
+		{"method with a name that linters know", [3]string{"a/a.go", "// Get", "// Format it.\nfunc (T) Format() {}\n\n// Get"}, []string{a, b, c}, nil},
 		// The API stays the same in these two. Only an analysis fact changes.
-		{"printf wrapper fact", [3]string{"a/a.go", "{ _, _ = format, args }", "{ fmt.Printf(format, args...) }"}, []string{a, b, c}, []string{"c.go", "printf", "wrong type"}},
-		{"deprecation fact", [3]string{"a/a.go", "// Do does it.", "// Do does it.\n//\n// Deprecated: do not."}, []string{a, b, c}, []string{"b.go", "SA1019"}},
+		{"printf wrapper fact", [3]string{"a/a.go", "{ _, _ = format, args }", "{ fmt.Printf(format, args...) }"}, []string{a, c}, []string{"c.go", "printf", "wrong type"}},
+		{"deprecation fact", [3]string{"a/a.go", "// Do does it.", "// Do does it.\n//\n// Deprecated: do not."}, []string{a, b}, []string{"b.go", "SA1019"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -349,7 +352,7 @@ func TestStatsExplainWhyPackagesWereAnalyzed(t *testing.T) {
 	second := lint()
 	out := compare(second, first)
 	assert.Regexp(t, `own files or settings +1 `, out)
-	assert.Regexp(t, `imports only +2 `, out)
+	assert.Regexp(t, `imports only +1 `, out)
 	// b and c import a directly, and nothing else about a changed.
 	assert.Regexp(t, `example\.com/m/a +facts printf +true +2 +\S+ +2 +\S+ +0 `, out)
 	assert.NotRegexp(t, `example\.com/m/a +api `, out)
@@ -469,4 +472,77 @@ func TestFormatReportsFilesInOrder(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, out, "f003.go")
 	assert.NotContains(t, out, "f200.go")
+}
+
+// c does not call Frobnicate, but the method decides what its type switch and
+// its conversion do.
+func TestMethodThatImplementsAnInterface(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	files["i/i.go"] = "// Package i has an interface.\npackage i\n\n// F is one.\ntype F interface{ Frobnicate() }\n"
+	files["c/c.go"] = `// Package c is the top.
+package c
+
+import (
+	"example.com/m/b"
+	"example.com/m/i"
+)
+
+// Is reports whether the value is an i.F.
+func Is() bool {
+	var v any = b.Wrap()
+	_, ok := v.(i.F)
+	return ok
+}
+`
+	m := newModule(t, files)
+	m.lint()
+	m.write(edited(files, "a/a.go", "// Get", "// Frobnicate it.\nfunc (T) Frobnicate() {}\n\n// Get"))
+	assert.Equal(t, []string{"example.com/m/a", "example.com/m/c"}, m.lint().analyzed)
+}
+
+// d embeds the type of a, so a new method on it can hide or change what d has.
+func TestMethodWithNameThatAnImporterMentions(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	files["d/d.go"] = `// Package d embeds.
+package d
+
+import "example.com/m/a"
+
+// Inner is embedded.
+type Inner struct{}
+
+// Frobnicate returns nothing.
+func (Inner) Frobnicate() {}
+
+type mid struct{ Inner }
+
+// D has two embedded values.
+type D struct {
+	a.T
+	mid
+}
+
+// Use uses the method.
+func Use(d D) { d.Frobnicate() }
+`
+	m := newModule(t, files)
+	m.lint()
+	m.write(edited(files, "a/a.go", "// Get", "// Frobnicate it.\nfunc (T) Frobnicate() error { return nil }\n\n// Get"))
+	r := m.lint()
+	assert.Equal(t, []string{"example.com/m/a", "example.com/m/d"}, r.analyzed)
+	r.requireFinding(t, "d.go", "errcheck")
+}
+
+func TestUnusedImportChangesReachImporterOfImporter(t *testing.T) {
+	t.Parallel()
+	files := chain()
+	files["a/a.go"] += "\n// Kind is an enumeration.\ntype Kind int\n\n// Kinds.\nconst (\n\tOne Kind = iota\n\tTwo\n)\n"
+	files["b/b.go"] += "\n// Of returns a kind.\nfunc Of() a.Kind { return a.One }\n"
+	files["c/c.go"] = "// Package c is the top.\npackage c\n\nimport \"example.com/m/b\"\n\n// Use switches.\nfunc Use() bool {\n\tk := b.Of()\n\treturn k == 1\n}\n"
+	m := newModule(t, files)
+	m.lint()
+	m.write(edited(files, "a/a.go", "\tTwo\n", "\tTwo\n\tThree\n"))
+	assert.Equal(t, []string{"example.com/m/a", "example.com/m/b", "example.com/m/c"}, m.lint().analyzed)
 }

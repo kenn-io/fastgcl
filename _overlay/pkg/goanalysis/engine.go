@@ -61,6 +61,8 @@ type engine struct {
 	nodes   []*node  // sorted by package ID
 	byTypes sync.Map // *types.Package -> *node
 
+	records bool // results can be reused by what they depend on, see engine_uses.go
+
 	cpu     chan struct{} // bounds running analyzers, parsers and type checkers
 	pkgSlot chan struct{} // bounds packages held in memory
 
@@ -89,9 +91,21 @@ type node struct {
 	imported bool  // some package imports this one
 
 	digested chan struct{} // closed once the fields up to summary are final
-	key      cache.Digest
+	own      cache.Digest  // files and settings of the package
+	key      cache.Digest  // own and the outputs of all imports
 	output   cache.Digest
 	summary  summary
+
+	declsOnce     sync.Once
+	decls         *declarations
+	interfaceOnce sync.Once
+	interfaces    map[string]bool
+
+	identifiers    []string // of an analyzed package, like the fields below
+	interfaceNames []string
+	usesKnown      bool
+	uses           []use
+	usesOutside    cache.Digest
 
 	loadTypes sync.Once // loads pkg.Types when the node was not analyzed
 	typesErr  error
@@ -137,6 +151,10 @@ type summary struct {
 	// importers of the plain package can observe.
 	Base  cache.Digest
 	Names []string // package-level names, when Base covers all of them
+
+	Decls      cache.Digest // key of the declarations
+	Package    cache.Digest // see declarations.Package
+	Interfaces []string     // method names of the package's interfaces
 }
 
 func newEngine(log logutils.Log, pkgCache *cache.Cache, loadMode LoadMode, sw *timeutils.Stopwatch,
@@ -180,6 +198,7 @@ func newEngine(log logutils.Log, pkgCache *cache.Cache, loadMode LoadMode, sw *t
 			gob.Register(f)
 		}
 	}
+	e.records = e.canUseRecords()
 	return e
 }
 
@@ -335,6 +354,23 @@ func (n *node) process() {
 			_, err := n.e.cache.GetBlob(n.subkey("checked"))
 			checked = err == nil
 		}
+		if !haveSummary {
+			if r := n.findRecord(n.summaryKind()); r != nil && r.Summary != nil {
+				sum, haveSummary = *r.Summary, true
+				_ = n.e.cache.PutGob(n.subkey(n.summaryKind()), sum) // a miss only costs time
+			}
+		}
+		if n.initial && !n.fromCache {
+			if r := n.findRecord("issues"); r != nil {
+				n.setCachedIssues(r.Issues)
+				n.fromCache = true
+				_ = n.e.cache.PutGob(n.subkey("issues"), r.Issues)
+			}
+		}
+		if !checked && n.findRecord("checked") != nil {
+			checked = true
+			_ = n.e.cache.PutBlob(n.subkey("checked"), nil)
+		}
 	})
 	if haveSummary {
 		n.summary = sum
@@ -365,6 +401,14 @@ func (n *node) process() {
 			_ = n.e.cache.PutBlob(n.subkey("checked"), nil) // a miss only costs time
 		}
 		publish()
+		if n.err != nil {
+			return
+		}
+		n.onCPU(func() { n.track("find uses", n.rememberUses) })
+		n.saveRecord(n.summaryKind(), record{Summary: &n.summary})
+		if n.checkOnly {
+			n.saveRecord("checked", record{})
+		}
 	})
 }
 
@@ -435,12 +479,13 @@ func (n *node) computeKey() error {
 	for _, path := range slices.Sorted(maps.Keys(pkg.Imports)) {
 		fmt.Fprintf(h, "import %s %s\n", path, pkg.Imports[path].ID)
 	}
-	n.stats.own = h.Sum()
+	n.own = h.Sum()
+	n.stats.own = n.own
 
 	if h, err = cache.NewDigest("package"); err != nil {
 		return err
 	}
-	fmt.Fprintf(h, "own %x\n", n.stats.own)
+	fmt.Fprintf(h, "own %x\n", n.own)
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
 		fmt.Fprintf(h, "dep %s %x\n", d.pkg.ID, d.output)
@@ -477,14 +522,16 @@ func (n *node) factAnalyzers() []*analysis.Analyzer {
 	return n.e.factAnalyzers
 }
 
-func (n *node) subkey(kind string) cache.Digest {
+func (n *node) subkey(kind string) cache.Digest { return n.subkeyOf(n.key, kind) }
+
+func (n *node) subkeyOf(key cache.Digest, kind string) cache.Digest {
 	h, err := cache.NewDigest(kind)
 	if err != nil {
 		panic(err)
 	}
-	fmt.Fprintf(h, "%x\n", n.key)
+	fmt.Fprintf(h, "%x\n", key)
 	analyzers := n.factAnalyzers()
-	if kind == "issues" {
+	if strings.HasSuffix(kind, "issues") {
 		analyzers = n.e.analyzers
 		fmt.Fprintf(h, "go.mod %s\n", cache.GoModDigest(slices.ContainsFunc(analyzers, readsRequirements)))
 	}

@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -163,7 +164,55 @@ func (b *builder) build(ctx context.Context) error {
 	if _, err := b.goOutput(ctx, "mod", "tidy"); err != nil {
 		return err
 	}
+	if err := b.writeLists(ctx); err != nil {
+		return err
+	}
 	return b.compile(ctx)
+}
+
+// auditedPlugins are the plugin modules whose linters observe no more than
+// _overlay/pkg/goanalysis/engine_uses.go accounts for.
+var auditedPlugins = []string{"go.kenn.io/kit"}
+
+var (
+	stringLiteral = regexp.MustCompile("`[^`]*`|\"(?:[^\"\\\\\\n]|\\\\.)*\"")
+	identifier    = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+)
+
+// writeLists generates the lists that engine_uses.go embeds.
+func (b *builder) writeLists(ctx context.Context) error {
+	dir := filepath.Join(b.main, "pkg", "goanalysis")
+	unaudited := []string{}
+	for _, p := range b.cfg.Plugins {
+		if !slices.Contains(auditedPlugins, p.Module) {
+			unaudited = append(unaudited, p.Module)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unaudited_modules.txt"), []byte(strings.Join(unaudited, "\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+	// go list needs the embedded file to exist.
+	words := filepath.Join(dir, "linter_words.txt")
+	if err := os.WriteFile(words, nil, 0o644); err != nil {
+		return err
+	}
+	files, err := b.goOutput(ctx, "list", "-deps", "-f", `{{if not .Standard}}{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{end}}`, "./cmd/golangci-lint")
+	if err != nil {
+		return err
+	}
+	found := map[string]bool{}
+	for file := range strings.FieldsFuncSeq(files, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		for _, literal := range stringLiteral.FindAll(data, -1) {
+			for _, word := range identifier.FindAll(literal, -1) {
+				found[string(word)] = true
+			}
+		}
+	}
+	return os.WriteFile(words, []byte(strings.Join(slices.Sorted(maps.Keys(found)), "\n")+"\n"), 0o644)
 }
 
 // unpack copies a module into dir and applies its edits.

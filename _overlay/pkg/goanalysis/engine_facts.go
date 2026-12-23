@@ -149,7 +149,19 @@ func (n *node) summarize(sum *summary) error {
 		}
 		sum.Facts[a.Name] = buf.Bytes()
 	}
-	var err error
+	sum.Interfaces = n.interfaceNames
+	decls, err := n.describe(enc, true)
+	if err != nil {
+		return err
+	}
+	n.decls = decls
+	sum.Package = decls.Package
+	if n.e.records && n.inMainModule() {
+		sum.Decls = decls.digest(nil)
+		if err := n.e.cache.PutGob(sum.Decls, decls); err != nil {
+			return err
+		}
+	}
 	if sum.Parts, err = n.digest(enc, nil); err != nil {
 		return err
 	}
@@ -189,25 +201,14 @@ func joinParts(parts map[string]cache.Digest) (cache.Digest, error) {
 // so statistics can tell which one changed.
 func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[string]cache.Digest, error) {
 	parts := map[string]cache.Digest{}
-	h, err := cache.NewDigest("api")
+	api, err := n.describe(enc, false)
 	if err != nil {
 		return nil, err
 	}
-	// Export a package that holds just these declarations, without a file set:
-	// moving a declaration does not change what importers see.
-	scope := n.pkg.Types.Scope()
-	pkg := types.NewPackage(n.pkg.PkgPath, n.pkg.Name)
-	for _, name := range scope.Names() {
-		if obj := scope.Lookup(name); obj.Exported() && (names == nil || names[name]) {
-			pkg.Scope().Insert(obj)
-		}
-	}
-	if err := writeExport(h, token.NewFileSet(), pkg); err != nil {
-		return nil, err
-	}
-	parts["api"] = h.Sum()
+	parts["api"] = api.digest(names)
 	for _, a := range n.factAnalyzers() {
-		if h, err = cache.NewDigest("facts"); err != nil {
+		h, err := cache.NewDigest("facts")
+		if err != nil {
 			return nil, err
 		}
 		for _, f := range visibleFacts(n.pkg.Types, n.facts[a].facts(), enc, names) {
