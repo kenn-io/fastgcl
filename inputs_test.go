@@ -104,6 +104,71 @@ func TestLintersThatLookBeyondTheImporter(t *testing.T) {
 	}
 }
 
+// A private field counts for an importer only if it has a value of the struct, or
+// converts a pointer to it.
+func TestPrivateFieldsOfImports(t *testing.T) {
+	const imports = "package b\n\nimport (\n\t\"bytes\"\n\t\"encoding/binary\"\n\t\"fmt\"\n\n\t\"example.com/m/a\"\n)\n\n" +
+		"var _, _, _ = bytes.NewReader, binary.Size, fmt.Print\n\n"
+	const api = `package a
+
+import "sync"
+
+var _ sync.Mutex
+
+// T is a struct.
+type T struct {
+	N int32
+	n int32
+}
+
+// U has the same fields.
+type U struct{ N, n int32 }
+
+// New makes one.
+func New() *T { return &T{n: 1} }
+
+// Next goes on.
+func (t *T) Next() *T { t.n++; return t }
+
+// Outer has a value of it.
+type Outer struct{ Inner T }
+`
+	const lock, text, slice, long = "n int32\n\tmu sync.Mutex", "n int32\n\ts string", "n int32\n\tb []byte", "n int32\n\tl int"
+	tests := []struct {
+		name, use, field string
+		finding          []string // in the importer, after adding the field
+	}{
+		{"pointer", "// F is.\nfunc F(t *a.T) int32 { return t.Next().N }\n", lock, nil},
+		{"pointer in a struct", "// S is.\ntype S struct{ T *a.T }\n\n// F is.\nfunc F() S { return S{T: a.New()} }\n", lock, nil},
+		{"value", "// F is.\nfunc F(t a.T) int32 { return t.N }\n", lock, []string{"copylocks", "lock by value"}},
+		{"value from a pointer", "// F is.\nfunc F(t *a.T) { u := *t; _ = u.N }\n", lock, []string{"copylocks", "copies lock value"}},
+		{"value behind another pointer", "// F is.\nfunc F(o *a.Outer) { u := o.Inner; _ = u.N }\n", lock, []string{"copylocks", "copies lock value"}},
+		{"value in a local type", "// S is.\ntype S struct{ T a.T }\n\n// F is.\nfunc F(s S) int32 { return s.T.N }\n", lock, []string{"copylocks", "lock by value"}},
+		{"printed pointer", "// F is.\nfunc F() { fmt.Printf(\"%d\\n\", a.New()) }\n", text, []string{"printf", "wrong type"}},
+		{"pointer in a variable of an interface type", "// F is.\nfunc F(t *a.T) {\n\tvar v any = t\n\t_ = binary.Write(&bytes.Buffer{}, binary.LittleEndian, v)\n}\n", long, []string{"SA1003"}},
+		{"converted pointer", "// F is.\nfunc F(t *a.T) *a.U { return (*a.U)(t) }\n", long, []string{"typecheck", "cannot convert"}},
+		{"comparison", "// F is.\nfunc F(t, u *a.T) bool { return *t == *u }\n", slice, []string{"typecheck", "cannot be compared"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			files := map[string]string{".golangci.yml": enable("govet, staticcheck"), "a/a.go": api, "b/b.go": imports + tt.use}
+			m := newModule(t, files)
+			require.Empty(t, m.lint().findings)
+			m.write(edited(files, "a/a.go", "\tn int32", "\t"+tt.field))
+			r := m.lint()
+			if tt.finding != nil {
+				r.requireFinding(t, append(tt.finding, "b/b.go")...)
+			} else {
+				assert.Empty(t, r.findings)
+			}
+			if strings.HasPrefix(tt.name, "pointer") && tt.finding == nil {
+				assert.NotContains(t, r.analyzed, "example.com/m/b")
+			}
+		})
+	}
+}
+
 func TestRuleFilesCanAskForAnyMethod(t *testing.T) {
 	t.Parallel()
 	const api = "package a\n\n// T is.\ntype T struct{ N int }\n\n// Reset does nothing.\nfunc (T) Reset() {}\n"

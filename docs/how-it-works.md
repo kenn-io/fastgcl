@@ -136,6 +136,7 @@ directive.
 | `_overlay/pkg/goanalysis/engine_analyze.go` | Loads types and runs analyzers |
 | `_overlay/pkg/goanalysis/engine_facts.go` | Stores facts and computes outputs |
 | `_overlay/pkg/goanalysis/engine_uses.go` | Decides what can be reused |
+| `_overlay/pkg/goanalysis/engine_reach.go` | Finds the types that a package uses, and whether their private fields count |
 | `_overlay/pkg/goanalysis/engine_verify.go` | `FASTGCL_VERIFY` |
 | `_gosec` | The call graph for gosec |
 | `main_test.go` | Compares cached runs with runs that have an empty cache |

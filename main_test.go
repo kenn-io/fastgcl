@@ -865,7 +865,7 @@ func TestOverlay(t *testing.T) {
 		return string(out)
 	}
 	for name, test := range map[string]struct{ module, tests, pkg string }{
-		"engine": {golangciModule, "HashFact|PluginAnalyzers", "./pkg/goanalysis"},
+		"engine": {golangciModule, "HashFact|PluginAnalyzers|Converted", "./pkg/goanalysis"},
 		"gosec":  {gosecModule, "SameCallGraph", "./internal/ssautil"},
 	} {
 		t.Run(name, func(t *testing.T) {
