@@ -28,8 +28,8 @@ func hashFact(w io.Writer, fact any) (err error) {
 }
 
 // hashValue covers what gob transmits, which is the exported fields. A type
-// with its own encoding is decoded again, and then all fields count, because
-// only transmitted data is left in them.
+// with its own encoding is decoded again, and then all its fields count,
+// because only transmitted data is left in them.
 func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 	if depth > maxFactDepth {
 		panic("too deep")
@@ -76,9 +76,13 @@ func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 		hashValue(w, v.Elem(), decoded, depth+1)
 	case reflect.Struct:
 		t := v.Type()
+		// In decoded data, a type without its own encoding can still have
+		// unexported fields. They were not transmitted, but can repeat the
+		// others, as an index does.
+		all := decoded && reflect.PointerTo(t).Implements(gobDecoderType)
 		fmt.Fprintf(w, "struct %d{", t.NumField())
 		for i := range t.NumField() {
-			if decoded || t.Field(i).IsExported() {
+			if all || t.Field(i).IsExported() {
 				fmt.Fprintf(w, "%d:", i)
 				hashValue(w, v.Field(i), decoded, depth+1)
 			}
@@ -118,6 +122,8 @@ func hashValue(w io.Writer, v reflect.Value, decoded bool, depth int) {
 		io.WriteString(w, "skipped;")
 	}
 }
+
+var gobDecoderType = reflect.TypeFor[gob.GobDecoder]()
 
 func gobEncoder(v reflect.Value) (gob.GobEncoder, bool) {
 	if !v.CanInterface() || v.Kind() == reflect.Pointer && v.IsNil() || v.Kind() == reflect.Interface {

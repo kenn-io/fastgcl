@@ -151,13 +151,12 @@ func (n *node) summarize(sum *summary) error {
 		sum.Facts[a.Name] = buf.Bytes()
 	}
 	sum.Interfaces = n.interfaceNames
-	decls, err := n.describe(enc, true)
-	if err != nil {
-		return err
-	}
-	sum.Package = decls.Package
+	var err error
 	if n.e.records && n.inMainModule() {
-		sum.Decls = decls
+		if sum.Decls, err = n.describe(enc, true); err != nil {
+			return err
+		}
+		sum.Package = sum.Decls.Package
 	}
 	if sum.Parts, err = n.digest(enc, nil); err != nil {
 		return err
