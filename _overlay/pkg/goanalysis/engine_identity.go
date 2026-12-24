@@ -3,7 +3,6 @@ package goanalysis
 import (
 	"fmt"
 	"go/types"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -25,7 +24,7 @@ func typeIdentity(t types.Type) string {
 // interfaces, whose own declarations can change. This holds for the types of
 // values. Constraints still name what they embed.
 func exactIdentity(t types.Type) string {
-	w := identityWriter{exact: true}
+	w := identityWriter{exact: true, seen: map[*types.Interface]int{}}
 	w.typ(t)
 	return w.String()
 }
@@ -34,10 +33,10 @@ type identityWriter struct {
 	strings.Builder
 	exact bool // see exactIdentity
 
-	// open holds the unnamed interfaces around the current type. A method of one
-	// can lead back to it: type I interface{ Next() interface{ I } }.
-	// The compiler rejects that, but go/types does not.
-	open []*types.Interface
+	// seen holds the interfaces written so far. Each is written once, because
+	// methods can lead to one along many paths, or back to it: the compiler
+	// rejects type I interface{ Next() interface{ I } }, but go/types does not.
+	seen map[*types.Interface]int
 }
 
 // member writes the name of a field or method.
@@ -151,12 +150,11 @@ func (w *identityWriter) typ(t types.Type) {
 			w.WriteString("implicit;")
 		}
 		if w.exact && t.IsMethodSet() {
-			if i := slices.IndexFunc(w.open, func(o *types.Interface) bool { return types.Identical(o, t) }); i >= 0 {
+			if i, ok := w.seen[t]; ok {
 				fmt.Fprintf(w, "same as %d}", i)
 				return
 			}
-			w.open = append(w.open, t)
-			defer func() { w.open = w.open[:len(w.open)-1] }()
+			w.seen[t] = len(w.seen)
 			for m := range t.Methods() { // embedded ones included
 				w.member(m)
 				w.typ(m.Type())

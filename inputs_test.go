@@ -439,6 +439,26 @@ type Right interface {
 	assert.Contains(t, m.lint().analyzed, "example.com/m/b", "a new method still counts")
 }
 
+// Every interface here leads to the one before it twice, so writing out each path
+// would take 2^40 steps.
+func TestSharedInterfacesOfMarkedPackages(t *testing.T) {
+	t.Parallel()
+	var chain strings.Builder
+	chain.WriteString("package a\n\n// Base is the contract.\n//\n//kit:interfacecheck\ntype Base interface{ Name() string }\n\n// I0 is the first.\ntype I0 interface{ Leaf() int }\n")
+	for i := range 40 {
+		fmt.Fprintf(&chain, "\n// I%d is.\ntype I%d interface {\n\tA%d() interface{ I%d }\n\tB%d() interface{ I%d }\n}\n", i+1, i+1, i, i, i, i)
+	}
+	files := map[string]string{
+		".golangci.yml": enable("kennlint") + "  settings:\n    custom:\n      kennlint: {type: module}\n",
+		"a/a.go":        chain.String(),
+		"b/b.go":        "package b\n\nimport \"example.com/m/a\"\n\n// T is.\ntype T struct{ B a.Base }\n",
+	}
+	m := newModule(t, files)
+	assert.ElementsMatch(t, []string{"example.com/m/a", "example.com/m/b"}, m.lint().analyzed)
+	m.write(edited(files, "a/a.go", "Leaf() int", "Leaf() string"))
+	assert.Contains(t, m.lint().analyzed, "example.com/m/b", "a method at the end of the chain still counts")
+}
+
 func TestRuleFilesCanAskForAnyMethod(t *testing.T) {
 	t.Parallel()
 	const api = "package a\n\n// T is.\ntype T struct{ N int }\n\n// Reset does nothing.\nfunc (T) Reset() {}\n"
