@@ -184,11 +184,13 @@ func (n *node) summarize(sum *summary) error {
 	sum.Interfaces = n.interfaceNames
 	sum.Directives = n.directives
 	var err error
-	if n.e.records && n.inMainModule() {
+	if n.e.records && n.tracked {
 		if sum.Decls, err = n.describe(enc, true); err != nil {
 			return err
 		}
 		sum.Package = sum.Decls.Package
+		sum.PackageFacts = n.hasPackageFacts()
+		sum.Lookups = sum.Decls.lookups()
 		sum.Contracts = n.contracts()
 	}
 	if sum.Parts, err = n.digest(enc, nil); err != nil {

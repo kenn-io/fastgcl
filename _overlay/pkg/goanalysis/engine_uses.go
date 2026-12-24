@@ -41,12 +41,17 @@ import (
 // has comments that linters read there, and for its external tests if these have
 // examples, whose names refer to declarations.
 //
-// Linters look up declarations of well-known packages by name. Packages outside
-// the main module are therefore covered as a whole, with all that they import.
+// Private fields of a struct count unless the package reaches it only behind a
+// pointer, see engine_reach.go.
+//
+// This holds for packages of all modules. Linters also look up declarations of
+// well-known packages by name, so there are two exceptions outside the main
+// module, see tracked and lookups. The standard library counts as a whole.
 
 // decl holds the digests of a package-level declaration.
 type decl struct {
-	Self    cache.Digest
+	Self    cache.Digest // without the private fields of a struct
+	Fields  cache.Digest // all fields of a struct with private ones
 	Methods map[string]cache.Digest
 }
 
@@ -60,6 +65,7 @@ type declarations struct {
 // use is a declaration that a package reaches.
 type use struct {
 	Path, Name string // Name is empty for the whole package
+	Private    bool   // whether private fields count
 	Digest     cache.Digest
 }
 
@@ -74,17 +80,38 @@ type record struct {
 // maxRecords bounds the results kept for one state of a package's own files.
 const maxRecords = 6
 
-//go:embed linter_words.txt
-var linterWordList string
+// The builder collects these from the source of the linters.
+var (
+	//go:embed linter_words.txt
+	linterWordList string // identifiers in string literals
+	//go:embed linter_names.txt
+	linterNameList string // names that a string literal can be meant to look up
+	//go:embed linter_paths.txt
+	linterPathList string // import paths in string literals
+)
 
-// linterWords holds the identifiers in string literals of the linters.
-var linterWords = sync.OnceValue(func() map[string]bool {
-	words := map[string]bool{}
-	for word := range strings.FieldsSeq(linterWordList) {
-		words[word] = true
+var (
+	linterWords = sync.OnceValue(func() map[string]bool { return setOf(linterWordList) })
+	linterNames = sync.OnceValue(func() map[string]bool { return setOf(linterNameList) })
+	linterPaths = sync.OnceValue(func() []string { return strings.Fields(linterPathList) })
+)
+
+func setOf(list string) map[string]bool {
+	set := map[string]bool{}
+	for word := range strings.FieldsSeq(list) {
+		set[word] = true
 	}
-	return words
-})
+	return set
+}
+
+// namedByLinter reports whether a linter mentions the package. It can then look
+// up any declaration there, also one with a name that it puts together. A linter
+// can mean all packages below a path, or a vendored copy.
+func namedByLinter(pkgPath string) bool {
+	return slices.ContainsFunc(linterPaths(), func(p string) bool {
+		return pkgPath == p || strings.HasPrefix(pkgPath, p+"/") || strings.HasSuffix(pkgPath, "/"+p)
+	})
+}
 
 // observesMore reports whether the results of a can depend on declarations of
 // the main module that the linted package does not reach. It is true for
@@ -154,6 +181,35 @@ func (e *engine) canUseRecords() bool {
 
 func (n *node) inMainModule() bool { return n.pkg.Module != nil && n.pkg.Module.Main }
 
+// isTracked reports whether records list the single declarations that they use of
+// the package. Otherwise any change to its output counts.
+func (n *node) isTracked() bool {
+	return n.inMainModule() || n.pkg.Module != nil && !namedByLinter(n.pkg.PkgPath)
+}
+
+// lookups covers the declarations with a name that a linter mentions. The linter
+// can look for them in any import, and it may recognize the package by something
+// else than its path.
+func (d *declarations) lookups() cache.Digest {
+	names := map[string]bool{}
+	for name := range d.Decls {
+		if linterNames()[name] {
+			names[name] = true
+		}
+	}
+	return d.digest(names)
+}
+
+// hasPackageFacts reports whether an analyzer has facts about the package itself.
+func (n *node) hasPackageFacts() bool {
+	for _, facts := range n.sent {
+		if slices.ContainsFunc(facts, func(f encodedFact) bool { return f.Path == "" }) {
+			return true
+		}
+	}
+	return false
+}
+
 var methodPath = regexp.MustCompile(`^([^.]+)\.M(\d+)(.*)$`)
 
 // contracts covers what [interfaceCheck] observes of a package that it has facts
@@ -207,6 +263,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 	scope := pkg.Scope()
 
 	selfs := map[string]*bytes.Buffer{}
+	fields := map[string]cache.Digest{}
 	methods := map[string]map[string]*bytes.Buffer{}
 	for _, name := range n.reachableNames() {
 		obj := scope.Lookup(name)
@@ -221,11 +278,24 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 		case *types.Const:
 			fmt.Fprintf(b, "%s = %s", typeIdentity(obj.Type()), obj.Val().ExactString())
 		case *types.TypeName:
-			describeType(b, obj)
 			named, ok := obj.Type().(*types.Named)
 			if !ok || obj.IsAlias() {
+				describeType(b, obj, nil)
 				break
 			}
+			underlying := named.Underlying()
+			if s, ok := underlying.(*types.Struct); ok {
+				describePromoted(b, named, s)
+				if visible, private := withoutPrivate(s, pkg); private {
+					all := typeIdentity(s)
+					if hasLocalType(s) {
+						all += fmt.Sprintf(" local %x", n.key)
+					}
+					fields[name] = digestOf("fields", []byte(all))
+					underlying = visible
+				}
+			}
+			describeType(b, obj, underlying)
 			describeMethods(b, named)
 			methods[name] = map[string]*bytes.Buffer{}
 			for m := range named.Methods() {
@@ -285,7 +355,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 
 	d := &declarations{Decls: make(map[string]decl, len(selfs)), Package: digestOf("package", whole.Bytes())}
 	for name, b := range selfs {
-		dd := decl{Self: digestOf("declaration", b.Bytes())}
+		dd := decl{Self: digestOf("declaration", b.Bytes()), Fields: fields[name]}
 		if ms := methods[name]; len(ms) > 0 {
 			dd.Methods = make(map[string]cache.Digest, len(ms))
 			for m, mb := range ms {
@@ -329,7 +399,9 @@ func (n *node) reachableNames() []string {
 	return slices.Sorted(maps.Keys(names))
 }
 
-func describeType(b *bytes.Buffer, obj *types.TypeName) {
+// describeType writes the declaration of a type. A defined type consists of
+// underlying.
+func describeType(b *bytes.Buffer, obj *types.TypeName, underlying types.Type) {
 	params := func(list *types.TypeParamList) {
 		for p := range list.TypeParams() {
 			fmt.Fprintf(b, "[%s %s]", p.Obj().Name(), typeIdentity(p.Constraint()))
@@ -341,8 +413,8 @@ func describeType(b *bytes.Buffer, obj *types.TypeName) {
 		fmt.Fprintf(b, "= %s", typeIdentity(t.Rhs()))
 	case *types.Named:
 		params(t.TypeParams())
-		b.WriteString(typeIdentity(t.Underlying()))
-		if hasLocalType(t.Underlying()) {
+		b.WriteString(typeIdentity(underlying))
+		if hasLocalType(underlying) {
 			fmt.Fprintf(b, " local")
 		}
 	default:
@@ -364,6 +436,24 @@ func describeMethods(b *bytes.Buffer, t *types.Named) {
 	}
 }
 
+// describePromoted writes the private methods that a struct gets from embedded
+// fields. A private field with the same name hides such a method, and then the
+// type no longer implements an interface that has it.
+func describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
+	embeds := false
+	for f := range s.Fields() {
+		embeds = embeds || f.Embedded()
+	}
+	if !embeds {
+		return
+	}
+	for m := range types.NewMethodSet(types.NewPointer(t)).Methods() {
+		if len(m.Index()) > 1 && !m.Obj().Exported() {
+			fmt.Fprintf(b, " promotes %s", m.Obj().Id())
+		}
+	}
+}
+
 func digestOf(kind string, data []byte) cache.Digest {
 	h, err := cache.NewDigest(kind)
 	if err != nil {
@@ -382,7 +472,7 @@ func (d *declarations) digest(names map[string]bool) cache.Digest {
 			continue
 		}
 		dd := d.Decls[name]
-		fmt.Fprintf(&b, "%s %x\n", name, dd.Self)
+		fmt.Fprintf(&b, "%s %x %x\n", name, dd.Self, dd.Fields)
 		for _, m := range slices.Sorted(maps.Keys(dd.Methods)) {
 			fmt.Fprintf(&b, ".%s %x\n", m, dd.Methods[m])
 		}
@@ -544,116 +634,116 @@ func (n *node) scanSource() (identifiers, interfaces []string) {
 	return slices.Sorted(maps.Keys(ids)), slices.Sorted(maps.Keys(methods))
 }
 
-// findUses returns the declarations of the main module that an analyzed
-// package reaches.
-func (n *node) findUses(identifiers []string) []use {
+// findUses returns the declarations of tracked packages that an analyzed package
+// reaches. It is not ok if records cannot describe them.
+func (n *node) findUses(identifiers []string) (uses []use, ok bool) {
 	visible := n.methodsVisible(identifiers)
-	reached := map[[2]string]bool{}
-	whole := func(p *types.Package) { reached[[2]string{p.Path(), ""}] = true }
-
-	seen := map[types.Type]bool{}
-	var walk func(t types.Type)
-	reach := func(obj types.Object) (isNew, inModule bool) {
+	reached := map[[2]string]reach{}
+	// visit records a declaration and reports whether its package is tracked.
+	visit := func(obj types.Object, how reach) bool {
 		p := obj.Pkg()
 		if p == nil {
-			return false, false
+			return false
 		}
 		d := n.e.node(p)
-		if d == nil || !d.inMainModule() {
-			return false, false // covered as a whole, with all that it reaches
+		if d == nil || !d.tracked {
+			return false // covered as a whole, with all that it reaches
 		}
 		if p == n.pkg.Types {
-			return true, true
-		}
-		if obj.Parent() != p.Scope() {
-			whole(p)
-			return true, true
+			return true
 		}
 		k := [2]string{p.Path(), obj.Name()}
-		isNew = !reached[k]
-		reached[k] = true
-		return isNew, true
+		if obj.Parent() != p.Scope() {
+			k[1] = "" // the whole package
+		}
+		reached[k] = max(reached[k], how)
+		return true
 	}
-	walk = func(t types.Type) {
-		walkTypes(t, seen, func(obj *types.TypeName) bool {
-			_, inModule := reach(obj)
-			if !inModule {
-				return false
-			}
-			if named, ok := obj.Type().(*types.Named); ok {
-				for m := range named.Methods() {
-					if obj.Pkg() == n.pkg.Types || visible.has(m.Name()) {
-						walk(m.Type())
-					}
-				}
-			}
-			return true
-		})
+	w := &reachWalker{
+		own:    n.pkg.Types,
+		seen:   map[types.Type]reach{},
+		visit:  func(obj *types.TypeName, how reach) bool { return visit(obj, how) },
+		method: visible.has,
+	}
+	if offsetsMatter() {
+		w.least = direct
 	}
 
-	object := func(obj types.Object) {
+	object := func(obj types.Object, how reach) {
 		if obj == nil {
 			return
 		}
 		if p := obj.Pkg(); p != nil && p != n.pkg.Types && obj.Parent() == p.Scope() {
-			reach(obj)
+			visit(obj, how)
 		}
-		walk(obj.Type())
+		w.walk(obj.Type(), how)
 	}
 	info := n.pkg.TypesInfo
-	for _, obj := range info.Uses {
-		object(obj)
+	pointees := pointees(info, n.pkg.Syntax)
+	at := func(x ast.Expr) reach {
+		if pointees[x] {
+			return behindPointer
+		}
+		return direct
+	}
+	for id, obj := range info.Uses {
+		object(obj, at(id))
 	}
 	for _, obj := range info.Defs {
-		object(obj)
+		object(obj, direct)
 	}
 	for _, obj := range info.Implicits {
-		object(obj)
+		object(obj, direct)
 	}
-	for _, tv := range info.Types {
-		walk(tv.Type)
+	for x, tv := range info.Types {
+		w.walk(tv.Type, at(x))
 	}
 	for _, inst := range info.Instances {
-		walk(inst.Type)
+		w.walk(inst.Type, direct)
+		for a := range inst.TypeArgs.Types() {
+			w.walk(a, converted)
+		}
 	}
 	for _, sel := range info.Selections {
-		walk(sel.Recv())
-		object(sel.Obj())
+		// For unsafe.Offsetof(p.f), the receiver is the struct, not the pointer.
+		// So all fields count, and the offset depends on them.
+		w.walk(sel.Recv(), direct)
+		object(sel.Obj(), direct)
 	}
+	eachConverted(info, n.pkg.Syntax, func(t types.Type) { w.walk(t, converted) })
 	for _, file := range n.pkg.Syntax {
 		for _, spec := range file.Imports {
 			if spec.Name != nil && spec.Name.Name == "." {
 				path, _ := strconv.Unquote(spec.Path.Value)
 				if imp := n.pkg.Imports[path]; imp != nil {
-					reached[[2]string{imp.PkgPath, ""}] = true
+					reached[[2]string{imp.PkgPath, ""}] = direct
 				}
 			}
 		}
 	}
 	if n.hasExternalExamples() {
 		for _, d := range n.direct {
-			if d.inMainModule() {
-				reached[[2]string{d.pkg.PkgPath, ""}] = true
+			if d.tracked {
+				reached[[2]string{d.pkg.PkgPath, ""}] = direct
 			}
 		}
 	}
 
-	current := n.modulePackages()
-	var uses []use
-	for k := range reached {
-		if k[1] != "" && reached[[2]string{k[0], ""}] {
+	current := n.trackedPackages()
+	for k, how := range reached {
+		if k[1] != "" && reached[[2]string{k[0], ""}] != unreached {
 			continue
 		}
-		digest, ok := n.digestUse(current, k[0], k[1], visible)
-		if !ok {
-			return nil // a variant of the package, which records do not cover
+		u := use{Path: k[0], Name: k[1], Private: how >= direct}
+		if u.Digest, ok = n.digestUse(current, u, visible); !ok {
+			return nil, false // a variant of the package, which records do not cover
 		}
-		uses = append(uses, use{k[0], k[1], digest})
+		uses = append(uses, u)
 	}
 	slices.SortFunc(uses, func(a, b use) int {
 		return strings.Compare(a.Path+" "+a.Name, b.Path+" "+b.Name)
 	})
-	return uses
+	return uses, true
 }
 
 // hasExternalExamples reports whether the package is an external test with
@@ -672,35 +762,38 @@ func (n *node) hasExternalExamples() bool {
 	return false
 }
 
-// modulePackages returns the transitive imports in the main module by path.
-func (n *node) modulePackages() map[string]*node {
+// trackedPackages returns the tracked transitive imports by path.
+func (n *node) trackedPackages() map[string]*node {
 	byPath := map[string]*node{}
 	n.closure.each(func(i int) {
-		if d := n.e.nodes[i]; d.inMainModule() {
+		if d := n.e.nodes[i]; d.tracked {
 			byPath[d.pkg.PkgPath] = d
 		}
 	})
 	return byPath
 }
 
-func (n *node) digestUse(current map[string]*node, path, name string, visible *visibleMethods) (cache.Digest, bool) {
-	d := current[path]
+func (n *node) digestUse(current map[string]*node, u use, visible *visibleMethods) (cache.Digest, bool) {
+	d := current[u.Path]
 	if d == nil || d.err != nil {
 		return cache.Digest{}, false
 	}
-	if name == "" {
+	if u.Name == "" {
 		return d.output, true
 	}
 	decls := d.summary.Decls
 	if decls == nil {
 		return cache.Digest{}, false
 	}
-	dd, ok := decls.Decls[name]
+	dd, ok := decls.Decls[u.Name]
 	if !ok {
 		return cache.Digest{}, false
 	}
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%x\n", dd.Self)
+	if u.Private {
+		fmt.Fprintf(&b, "fields %x\n", dd.Fields)
+	}
 	for _, m := range slices.Sorted(maps.Keys(dd.Methods)) {
 		if visible.has(m) {
 			fmt.Fprintf(&b, "%s %x\n", m, dd.Methods[m])
@@ -721,13 +814,17 @@ func (n *node) recordsUsable() bool {
 }
 
 // outside covers what a package observes of its imports apart from single
-// declarations of the main module.
+// declarations of tracked packages.
+//
+// A tracked package that is not imported directly appears here only if it has
+// something to observe. A new one must not count by itself: a dependency update
+// often adds some, and all packages above it would be linted again.
 func (n *node) outside() cache.Digest {
-	// Another module can import the main module. findUses does not look into
-	// its types, so what they consist of counts as a whole too.
+	// A package that counts as a whole can import a tracked one. findUses does
+	// not look into its types, so what they consist of counts as a whole too.
 	behind := make(bitset, len(n.closure))
 	n.closure.each(func(i int) {
-		if d := n.e.nodes[i]; !d.inMainModule() {
+		if d := n.e.nodes[i]; !d.tracked {
 			behind.union(d.closure)
 		}
 	})
@@ -735,19 +832,25 @@ func (n *node) outside() cache.Digest {
 	var b bytes.Buffer
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
-		if !d.inMainModule() {
+		if !d.tracked {
 			fmt.Fprintf(&b, "%s %x\n", d.pkg.ID, d.output)
 			return
 		}
-		fmt.Fprintf(&b, "%s %x\n", d.pkg.PkgPath, d.summary.Package)
+		direct := slices.Contains(n.direct, d)
+		if direct || d.summary.PackageFacts {
+			fmt.Fprintf(&b, "package %s %x\n", d.pkg.PkgPath, d.summary.Package)
+		}
+		if direct && !d.inMainModule() {
+			fmt.Fprintf(&b, "lookups %s %x\n", d.pkg.PkgPath, d.summary.Lookups)
+		}
 		if behind.has(i) || d.summary.Directives {
-			fmt.Fprintf(&b, "whole %x\n", d.output)
+			fmt.Fprintf(&b, "whole %s %x\n", d.pkg.PkgPath, d.output)
 		}
 		if d.summary.Facts[sumTypes] != nil {
-			fmt.Fprintf(&b, "%s %x\n", sumTypes, d.output)
+			fmt.Fprintf(&b, "%s %s %x\n", sumTypes, d.pkg.PkgPath, d.output)
 		}
 		if d.summary.Facts[interfaceCheck] != nil {
-			fmt.Fprintf(&b, "%s %x\n", interfaceCheck, d.summary.Contracts)
+			fmt.Fprintf(&b, "%s %s %x\n", interfaceCheck, d.pkg.PkgPath, d.summary.Contracts)
 		}
 	})
 	return digestOf("outside", b.Bytes())
@@ -773,7 +876,7 @@ func (n *node) findRecord(kind string) *record {
 		return nil
 	}
 	outside := n.outside()
-	current := n.modulePackages()
+	current := n.trackedPackages()
 	var visible *visibleMethods
 	for i := range rs.List {
 		r := &rs.List[i]
@@ -784,7 +887,7 @@ func (n *node) findRecord(kind string) *record {
 			visible = n.methodsVisible(rs.Identifiers)
 		}
 		same := !slices.ContainsFunc(r.Uses, func(u use) bool {
-			digest, ok := n.digestUse(current, u.Path, u.Name, visible)
+			digest, ok := n.digestUse(current, u, visible)
 			return !ok || digest != u.Digest
 		})
 		if same {
@@ -820,15 +923,9 @@ func (n *node) rememberUses() {
 	if !n.recordsUsable() {
 		return
 	}
-	uses := n.findUses(n.identifiers)
-	if uses == nil && len(n.modulePackages()) > 0 && n.reachesModule() {
+	uses, ok := n.findUses(n.identifiers)
+	if !ok {
 		return
 	}
 	n.uses, n.usesOutside, n.usesKnown = uses, n.outside(), true
-}
-
-// reachesModule reports whether a direct import is in the main module, so that
-// having no uses means that they could not be determined.
-func (n *node) reachesModule() bool {
-	return slices.ContainsFunc(n.direct, (*node).inMainModule)
 }

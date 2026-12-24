@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -205,6 +207,199 @@ func (B) Visit(interface{ Do() }) {}
 			}
 		})
 	}
+}
+
+// A private field counts for an importer only if it has a value of the struct, or
+// converts a pointer to it.
+func TestPrivateFieldsOfImports(t *testing.T) {
+	const imports = "package b\n\nimport (\n\t\"bytes\"\n\t\"encoding/binary\"\n\t\"fmt\"\n\t\"unsafe\"\n\n\t\"example.com/m/a\"\n)\n\n" +
+		"var _, _, _ = bytes.NewReader, binary.Size, fmt.Print\n\nvar _ unsafe.Pointer\n\n"
+	const api = `package a
+
+import "sync"
+
+var _ sync.Mutex
+
+// T is a struct.
+type T struct {
+	base
+	n int32
+	N int32
+}
+
+type base struct{}
+
+func (base) tag() {}
+
+// Tagged has a method that only this package can name.
+type Tagged interface{ tag() }
+
+// U has the same fields.
+type U struct {
+	base
+	n, N int32
+}
+
+// New makes one.
+func New() *T { return &T{n: 1} }
+
+// Next goes on.
+func (t *T) Next() *T { t.n++; return t }
+
+// Plain has no private field.
+type Plain struct {
+	M int32
+}
+
+// Outer has a value of it.
+type Outer struct{ Inner T }
+
+// Embeds promotes its fields.
+type Embeds struct{ T }
+`
+	const lock, text, slice, long = "n int32\n\tmu sync.Mutex", "n int32\n\ts string", "n int32\n\tb []byte", "n int32\n\tl int"
+	tests := []struct {
+		name, use, field string   // field replaces n of T, or is empty to add one to Plain
+		finding          []string // in the importer, after adding the field
+	}{
+		{"pointer", "// F is.\nfunc F(t *a.T) int32 { return t.Next().N }\n", lock, nil},
+		{"pointer in a struct", "// S is.\ntype S struct{ T *a.T }\n\n// F is.\nfunc F() S { return S{T: a.New()} }\n", lock, nil},
+		{"value", "// F is.\nfunc F(t a.T) int32 { return t.N }\n", lock, []string{"copylocks", "lock by value"}},
+		{"value from a pointer", "// F is.\nfunc F(t *a.T) { u := *t; _ = u.N }\n", lock, []string{"copylocks", "copies lock value"}},
+		{"value behind another pointer", "// F is.\nfunc F(o *a.Outer) { u := o.Inner; _ = u.N }\n", lock, []string{"copylocks", "copies lock value"}},
+		{"value in a local type", "// S is.\ntype S struct{ T a.T }\n\n// F is.\nfunc F(s S) int32 { return s.T.N }\n", lock, []string{"copylocks", "lock by value"}},
+		{"printed pointer", "// F is.\nfunc F() { fmt.Printf(\"%d\\n\", a.New()) }\n", text, []string{"printf", "wrong type"}},
+		{"pointer in a variable of an interface type", "// F is.\nfunc F(t *a.T) {\n\tvar v any = t\n\t_ = binary.Write(&bytes.Buffer{}, binary.LittleEndian, v)\n}\n", long, []string{"SA1003"}},
+		{"converted pointer", "// F is.\nfunc F(t *a.T) *a.U { return (*a.U)(t) }\n", long, []string{"typecheck", "cannot convert"}},
+		{"pointer converted from a type parameter", "// F is.\nfunc F[P interface{ *a.T }](p P) *a.U { return (*a.U)(p) }\n", long, []string{"typecheck", "cannot convert"}},
+		{"assertion that depends on a promoted method", "// F is.\nfunc F(v a.Tagged) bool { _, ok := v.(*a.T); return ok }\n", "n int32\n\ttag int", []string{"typecheck", "impossible type assertion"}},
+		{"shortened literal", "// V is.\nvar V = []*a.Plain{{1}}\n", "", []string{"typecheck", "too few values"}},
+		{"conversion in a signature", "// F is.\nfunc F(_ [unsafe.Sizeof((*a.U)((*a.T)(nil)))]int) {}\n", long, []string{"typecheck", "cannot convert"}},
+		{"conversion in the signature of a literal", "// V is.\nvar V = func(_ [unsafe.Sizeof((*a.U)((*a.T)(nil)))]int) {}\n", long, []string{"typecheck", "cannot convert"}},
+		{"offset behind a pointer", "// F is.\nfunc F(t *a.T) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
+		{"offset of a promoted field", "// F is.\nfunc F(t *a.Embeds) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
+		{"comparison", "// F is.\nfunc F(t, u *a.T) bool { return *t == *u }\n", slice, []string{"typecheck", "cannot be compared"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			files := map[string]string{
+				".golangci.yml": enable("govet, staticcheck") + "  settings: {govet: {disable: [composites]}}\n",
+				"a/a.go":        api,
+				"b/b.go":        imports + tt.use,
+			}
+			m := newModule(t, files)
+			require.Empty(t, m.lint().findings)
+			if tt.field != "" {
+				m.write(edited(files, "a/a.go", "\tn int32", "\t"+tt.field))
+			} else {
+				m.write(edited(files, "a/a.go", "M int32", "M int32\n\tm int32"))
+			}
+			r := m.lint()
+			if tt.finding != nil {
+				r.requireFinding(t, append(tt.finding, "b/b.go")...)
+			} else {
+				assert.Empty(t, r.findings)
+			}
+			if tt.finding == nil {
+				reused := !slices.Contains(r.analyzed, "example.com/m/b")
+				assert.Equal(t, strconv.IntSize == 64, reused, "private fields always count on systems with 32 bits")
+			}
+		})
+	}
+}
+
+// Package d uses a few declarations of another module, dep. It also uses a package
+// that a linter names, and so does e. Package f only imports dep. Each edit is to
+// another module.
+func TestUsesOfOtherModules(t *testing.T) {
+	const testify = "github.com/stretchr/testify"
+	files := map[string]string{
+		".golangci.yml": enable("staticcheck, testifylint"),
+		"go.mod": "module example.com/m\n\ngo 1.27\n\nrequire (\n\texample.com/dep v1.0.0\n\t" + testify + " v1.0.0\n)\n\n" +
+			"replace example.com/dep => ./dep\n\nreplace " + testify + " => ./testify\n",
+		"dep/go.mod":               "module example.com/dep\n\ngo 1.27\n",
+		"testify/go.mod":           "module " + testify + "\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n",
+		"testify/assert/assert.go": "package assert\n\nimport \"example.com/dep/inner\"\n\n// Holder has a part.\ntype Holder struct{ Part inner.Part }\n\n// Frob is not in the real package.\nfunc Frob(t, v any, msgAndArgs ...any) bool { return t == v && msgAndArgs == nil }\n",
+		"dep/inner/inner.go":       "package inner\n\n// Part is a part of dep.T.\ntype Part struct{ N int }\n",
+		"dep/other/other.go":       "package other\n\n// F is not used yet.\nfunc F() {}\n",
+		"e/e.go":                   "package e\n\nimport \"github.com/stretchr/testify/assert\"\n\n// Seen is a set.\nvar Seen = map[assert.Holder]bool{}\n",
+		"f/f.go":                   "package f\n\nimport _ \"example.com/dep\"\n",
+		"dep/dep.go": `// Package dep is a dependency.
+package dep
+
+import "example.com/dep/inner"
+
+// T is a value.
+type T struct{ Part inner.Part }
+
+// Do does it.
+func Do() {}
+
+// Unused is not used.
+type Unused struct{ N int }
+`,
+		"d/d.go": `package d
+
+import (
+	"example.com/dep"
+	"github.com/stretchr/testify/assert"
+)
+
+// Same compares.
+func Same(a, b dep.T) bool {
+	dep.Do()
+	return a == b && assert.Frob(a, b, "")
+}
+`,
+	}
+	tests := []struct {
+		name, file, old, new string
+		cached               bool
+		finding              []string
+	}{
+		{"name that a linter looks up", "dep/dep.go", "// Unused is", "// Database is new.\nfunc Database() {}\n\n// Unused is", false, nil},
+		{"declaration that nobody uses", "dep/dep.go", "Unused struct{ N int }", "Unused struct{ N, M int }", true, nil},
+		{"new indirect package", "dep/dep.go", "import \"example.com/dep/inner\"\n", "import (\n\t\"example.com/dep/inner\"\n\t_ \"example.com/dep/other\"\n)\n", true, nil},
+		{"used function", "dep/dep.go", "// Do does it.", "// Do does it.\n//\n// Deprecated: do not.", false, []string{"d/d.go", "SA1019", "dep.Do"}},
+		{"imported package", "dep/dep.go", "// Package dep is a dependency.", "// Package dep is a dependency.\n//\n// Deprecated: use another.", false, []string{"d/d.go", "SA1019", "example.com/dep is deprecated"}},
+		{"part of a type in an indirect package", "dep/inner/inner.go", "N int", "N []int", false, []string{"d/d.go", "typecheck", "cannot be compared"}},
+		{"part of a type in a package that a linter names", "dep/inner/inner.go", "N int", "N []int", false, []string{"e/e.go", "typecheck", "map key"}},
+		{"name that a linter builds", "testify/assert/assert.go", "// Frob is", "// Frobf is new.\nfunc Frobf(t, v any, msg string, args ...any) bool { return Frob(t, v, msg, args) }\n\n// Frob is", false, []string{"d/d.go", "testifylint", "empty message"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := newModule(t, files)
+			require.Empty(t, m.lint().findings)
+			m.write(edited(files, tt.file, tt.old, tt.new))
+			r := m.lint()
+			if tt.finding == nil {
+				assert.Empty(t, r.findings)
+			} else {
+				r.requireFinding(t, tt.finding...)
+			}
+			assert.Equal(t, tt.cached, len(r.analyzed) == 0, "analyzed %v", r.analyzed)
+		})
+	}
+}
+
+func TestLookupsOfLinters(t *testing.T) {
+	names, paths := map[string]bool{}, map[string]bool{}
+	require.NoError(t, findLookups("x.go", []byte(`package x
+
+import _ "example.com/imported/pkg"
+
+var _ = []string{
+	"Database",
+	"net/http.Response",
+	"(*example.com/sql/v2.DB).Close",
+	"a sentence with Words and example.com/some/path in it",
+	`+"`raw/path.Name`"+`,
+}
+`), names, paths))
+	assert.Equal(t, map[string]bool{"Database": true, "Response": true, "DB": true, "Close": true, "com": true, "Name": true}, names)
+	assert.Equal(t, map[string]bool{"example.com/sql/v2": true, "example.com/some/path": true}, paths)
 }
 
 func TestRuleFilesCanAskForAnyMethod(t *testing.T) {

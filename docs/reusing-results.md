@@ -27,7 +27,29 @@ something in its code leads there. A type leads to its fields, and to the types
 of those fields. The hash of a declaration covers its type, its value if it is a
 constant, and the facts about it.
 
-This detailed list covers only packages of the main module.
+This detailed list covers packages of the main module and of all other modules,
+but not the standard library.
+
+### Private fields
+
+A linter can see the private fields of an imported struct. It reports a large
+struct that is copied, or one with a lock. For that, the package needs a value of
+the type. Often it has only a pointer, such as the `*Client` that a constructor
+returns, and then a new private field changes nothing that a linter reports.
+
+So private fields count if the package
+
+- has a value of the type anywhere, also as a part of another value,
+- converts a pointer to it to an interface or another type. `Printf` prints what a
+  pointer leads to, so vet looks there too, or
+- asks for the offset of one of its fields with `unsafe.Offsetof`.
+
+They always count on systems with 32 bits, where linters look at the alignment of
+fields.
+
+A private field can hide a private method that the struct gets from an embedded
+one, and then the type no longer implements an interface. So the names of such
+methods always count.
 
 ### Methods
 
@@ -52,9 +74,9 @@ whether it has exported methods, and how many methods an empty struct has.
 
 For these, any change to the output counts:
 
-- packages outside the main module, because linters look up their declarations by
-  name
-- packages of the main module that such an outside package imports
+- packages of the standard library
+- packages of other modules that a linter mentions, see below
+- packages that one of these imports
 - packages that declare a sum type, if `gochecksumtype` is enabled
 - packages with a `bodyclose:handled` or `exhaustruct:` comment, which these
   linters read in the source of an import
@@ -70,6 +92,23 @@ function body counts.
 the interfaces of a package in which one is marked, also if the type's own
 package mentions none of them. So the methods of all exported interfaces in such
 a package count for everything above it. Its other declarations count as usual.
+
+### What linters look up by name
+
+A linter can look for a declaration that the package does not mention. For
+example, `testifylint` checks whether testify has an `Equalf` when it sees a call
+of `Equal`. The build therefore collects two lists from the string literals in the
+source of the linters:
+
+- **Import paths.** A package counts as a whole if a linter mentions its path, or a
+  path above it.
+- **Names** that are a string of their own, such as `"Database"`. In a direct import
+  from another module, a declaration with such a name counts. This is for linters
+  that recognize a package by something else than its path.
+
+A package that is imported only indirectly counts through the declarations that
+are used, or if an analyzer has facts about the package itself. So a dependency
+update that brings a new indirect package lints nothing again by itself.
 
 ## The assumption behind it
 
