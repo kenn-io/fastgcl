@@ -50,8 +50,8 @@ out whether a linter uses it on an import or only on the package it checks. The
 search does not find every way to look further, so also read what new linters do
 with `pass.Pkg.Imports()`, `AllObjectFacts` and `AllPackageFacts`.
 
-- If a linter looks further only at imports it has facts about, add it to
-  `listsPackages` in `engine_uses.go`.
+- If a linter looks further only at imports it has facts about, let `outside` in
+  `engine_uses.go` count these as a whole, as it does for `sumTypes`.
 - If it can look at any import, make `observesMore` return true for it. This
   turns off the finer rule for every run that enables the linter.
 - If it reads the requirements in `go.mod`, add it to `readsRequirements` in

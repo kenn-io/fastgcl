@@ -178,6 +178,7 @@ type summary struct {
 	Package      cache.Digest // see declarations.Package
 	PackageFacts bool         // whether Package covers a fact
 	Lookups      cache.Digest // see declarations.lookups
+	Contracts    cache.Digest // see node.contracts
 
 	Interfaces []string // method names of the package's interfaces
 

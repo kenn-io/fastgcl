@@ -15,7 +15,7 @@ nobody notices it. Rank such findings high, and look for them first in
   digest, a declaration that a linter observes but `findUses` does not record,
   and a build setting or file that no key covers.
 - A linter that looks at more than the declarations a package reaches, and is
-  not covered by `observesMore`, `listsPackages`, the rule for packages outside
+  not covered by `observesMore`, `sumTypes`, `contracts`, the rule for packages outside
   the main module, the rule for private fields in `engine_reach.go`, or the method
   rule in `visibleMethods`. Name the linter and the code that looks there.
 - Results of one package variant, platform or configuration used for another.

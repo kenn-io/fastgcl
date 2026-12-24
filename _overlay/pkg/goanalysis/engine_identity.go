@@ -19,7 +19,25 @@ func typeIdentity(t types.Type) string {
 	return w.String()
 }
 
-type identityWriter struct{ strings.Builder }
+// exactIdentity describes t so that types have the same description only if
+// they are identical now. typeIdentity writes the names of aliases and embedded
+// interfaces, whose own declarations can change. This holds for the types of
+// values. Constraints still name what they embed.
+func exactIdentity(t types.Type) string {
+	w := identityWriter{exact: true, seen: map[*types.Interface]int{}}
+	w.typ(t)
+	return w.String()
+}
+
+type identityWriter struct {
+	strings.Builder
+	exact bool // see exactIdentity
+
+	// seen holds the interfaces written so far. Each is written once, because
+	// methods can lead to one along many paths, or back to it: the compiler
+	// rejects type I interface{ Next() interface{ I } }, but go/types does not.
+	seen map[*types.Interface]int
+}
 
 // member writes the name of a field or method.
 func (w *identityWriter) member(obj types.Object) {
@@ -75,6 +93,10 @@ func (w *identityWriter) typ(t types.Type) {
 	case *types.Basic:
 		w.WriteString(t.Name())
 	case *types.Alias:
+		if w.exact {
+			w.typ(types.Unalias(t))
+			return
+		}
 		w.WriteString("alias ")
 		w.name(t.Obj(), t.TypeArgs())
 	case *types.Named:
@@ -126,6 +148,20 @@ func (w *identityWriter) typ(t types.Type) {
 		w.WriteString("interface{")
 		if t.IsImplicit() {
 			w.WriteString("implicit;")
+		}
+		if w.exact && t.IsMethodSet() {
+			if i, ok := w.seen[t]; ok {
+				fmt.Fprintf(w, "same as %d}", i)
+				return
+			}
+			w.seen[t] = len(w.seen)
+			for m := range t.Methods() { // embedded ones included
+				w.member(m)
+				w.typ(m.Type())
+				w.WriteString(";")
+			}
+			w.WriteString("}")
+			return
 		}
 		for m := range t.ExplicitMethods() {
 			w.member(m)
