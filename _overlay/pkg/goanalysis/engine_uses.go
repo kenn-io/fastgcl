@@ -44,8 +44,9 @@ import (
 // Private fields of a struct count unless the package reaches it only behind a
 // pointer, see engine_reach.go.
 //
-// Linters look up declarations of well-known packages by name. Packages outside
-// the main module are therefore covered as a whole, with all that they import.
+// This holds for packages of all modules. Linters also look up declarations of
+// well-known packages by name, so there are two exceptions outside the main
+// module, see tracked and lookups. The standard library counts as a whole.
 
 // decl holds the digests of a package-level declaration.
 type decl struct {
@@ -79,17 +80,38 @@ type record struct {
 // maxRecords bounds the results kept for one state of a package's own files.
 const maxRecords = 6
 
-//go:embed linter_words.txt
-var linterWordList string
+// The builder collects these from the source of the linters.
+var (
+	//go:embed linter_words.txt
+	linterWordList string // identifiers in string literals
+	//go:embed linter_names.txt
+	linterNameList string // names that a string literal can be meant to look up
+	//go:embed linter_paths.txt
+	linterPathList string // import paths in string literals
+)
 
-// linterWords holds the identifiers in string literals of the linters.
-var linterWords = sync.OnceValue(func() map[string]bool {
-	words := map[string]bool{}
-	for word := range strings.FieldsSeq(linterWordList) {
-		words[word] = true
+var (
+	linterWords = sync.OnceValue(func() map[string]bool { return setOf(linterWordList) })
+	linterNames = sync.OnceValue(func() map[string]bool { return setOf(linterNameList) })
+	linterPaths = sync.OnceValue(func() []string { return strings.Fields(linterPathList) })
+)
+
+func setOf(list string) map[string]bool {
+	set := map[string]bool{}
+	for word := range strings.FieldsSeq(list) {
+		set[word] = true
 	}
-	return words
-})
+	return set
+}
+
+// namedByLinter reports whether a linter mentions the package. It can then look
+// up any declaration there, also one with a name that it puts together. A linter
+// can mean all packages below a path, or a vendored copy.
+func namedByLinter(pkgPath string) bool {
+	return slices.ContainsFunc(linterPaths(), func(p string) bool {
+		return pkgPath == p || strings.HasPrefix(pkgPath, p+"/") || strings.HasSuffix(pkgPath, "/"+p)
+	})
+}
 
 // observesMore reports whether the results of a can depend on declarations of
 // the main module that the linted package does not reach. It is true for
@@ -157,6 +179,35 @@ func (e *engine) canUseRecords() bool {
 }
 
 func (n *node) inMainModule() bool { return n.pkg.Module != nil && n.pkg.Module.Main }
+
+// isTracked reports whether records list the single declarations that they use of
+// the package. Otherwise any change to its output counts.
+func (n *node) isTracked() bool {
+	return n.inMainModule() || n.pkg.Module != nil && !namedByLinter(n.pkg.PkgPath)
+}
+
+// lookups covers the declarations with a name that a linter mentions. The linter
+// can look for them in any import, and it may recognize the package by something
+// else than its path.
+func (d *declarations) lookups() cache.Digest {
+	names := map[string]bool{}
+	for name := range d.Decls {
+		if linterNames()[name] {
+			names[name] = true
+		}
+	}
+	return d.digest(names)
+}
+
+// hasPackageFacts reports whether an analyzer has facts about the package itself.
+func (n *node) hasPackageFacts() bool {
+	for _, facts := range n.sent {
+		if slices.ContainsFunc(facts, func(f encodedFact) bool { return f.Path == "" }) {
+			return true
+		}
+	}
+	return false
+}
 
 var methodPath = regexp.MustCompile(`^([^.]+)\.M(\d+)(.*)$`)
 
@@ -538,19 +589,19 @@ func (n *node) scanSource() (identifiers, interfaces []string) {
 	return slices.Sorted(maps.Keys(ids)), slices.Sorted(maps.Keys(methods))
 }
 
-// findUses returns the declarations of the main module that an analyzed
-// package reaches.
-func (n *node) findUses(identifiers []string) []use {
+// findUses returns the declarations of tracked packages that an analyzed package
+// reaches. It is not ok if records cannot describe them.
+func (n *node) findUses(identifiers []string) (uses []use, ok bool) {
 	visible := n.methodsVisible(identifiers)
 	reached := map[[2]string]reach{}
-	// visit records a declaration and reports whether it is in the main module.
+	// visit records a declaration and reports whether its package is tracked.
 	visit := func(obj types.Object, how reach) bool {
 		p := obj.Pkg()
 		if p == nil {
 			return false
 		}
 		d := n.e.node(p)
-		if d == nil || !d.inMainModule() {
+		if d == nil || !d.tracked {
 			return false // covered as a whole, with all that it reaches
 		}
 		if p == n.pkg.Types {
@@ -627,29 +678,27 @@ func (n *node) findUses(identifiers []string) []use {
 	}
 	if n.hasExternalExamples() {
 		for _, d := range n.direct {
-			if d.inMainModule() {
+			if d.tracked {
 				reached[[2]string{d.pkg.PkgPath, ""}] = direct
 			}
 		}
 	}
 
-	current := n.modulePackages()
-	var uses []use
+	current := n.trackedPackages()
 	for k, how := range reached {
 		if k[1] != "" && reached[[2]string{k[0], ""}] != unreached {
 			continue
 		}
 		u := use{Path: k[0], Name: k[1], Private: how >= direct}
-		var ok bool
 		if u.Digest, ok = n.digestUse(current, u, visible); !ok {
-			return nil // a variant of the package, which records do not cover
+			return nil, false // a variant of the package, which records do not cover
 		}
 		uses = append(uses, u)
 	}
 	slices.SortFunc(uses, func(a, b use) int {
 		return strings.Compare(a.Path+" "+a.Name, b.Path+" "+b.Name)
 	})
-	return uses
+	return uses, true
 }
 
 // hasExternalExamples reports whether the package is an external test with
@@ -668,11 +717,11 @@ func (n *node) hasExternalExamples() bool {
 	return false
 }
 
-// modulePackages returns the transitive imports in the main module by path.
-func (n *node) modulePackages() map[string]*node {
+// trackedPackages returns the tracked transitive imports by path.
+func (n *node) trackedPackages() map[string]*node {
 	byPath := map[string]*node{}
 	n.closure.each(func(i int) {
-		if d := n.e.nodes[i]; d.inMainModule() {
+		if d := n.e.nodes[i]; d.tracked {
 			byPath[d.pkg.PkgPath] = d
 		}
 	})
@@ -720,13 +769,17 @@ func (n *node) recordsUsable() bool {
 }
 
 // outside covers what a package observes of its imports apart from single
-// declarations of the main module.
+// declarations of tracked packages.
+//
+// A tracked package that is not imported directly appears here only if it has
+// something to observe. A new one must not count by itself: a dependency update
+// often adds some, and all packages above it would be linted again.
 func (n *node) outside() cache.Digest {
-	// Another module can import the main module. findUses does not look into
-	// its types, so what they consist of counts as a whole too.
+	// A package that counts as a whole can import a tracked one. findUses does
+	// not look into its types, so what they consist of counts as a whole too.
 	behind := make(bitset, len(n.closure))
 	n.closure.each(func(i int) {
-		if d := n.e.nodes[i]; !d.inMainModule() {
+		if d := n.e.nodes[i]; !d.tracked {
 			behind.union(d.closure)
 		}
 	})
@@ -734,17 +787,23 @@ func (n *node) outside() cache.Digest {
 	var b bytes.Buffer
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
-		if !d.inMainModule() {
+		if !d.tracked {
 			fmt.Fprintf(&b, "%s %x\n", d.pkg.ID, d.output)
 			return
 		}
-		fmt.Fprintf(&b, "%s %x\n", d.pkg.PkgPath, d.summary.Package)
+		direct := slices.Contains(n.direct, d)
+		if direct || d.summary.PackageFacts {
+			fmt.Fprintf(&b, "package %s %x\n", d.pkg.PkgPath, d.summary.Package)
+		}
+		if direct && !d.inMainModule() {
+			fmt.Fprintf(&b, "lookups %s %x\n", d.pkg.PkgPath, d.summary.Lookups)
+		}
 		if behind.has(i) || d.summary.Directives {
-			fmt.Fprintf(&b, "whole %x\n", d.output)
+			fmt.Fprintf(&b, "whole %s %x\n", d.pkg.PkgPath, d.output)
 		}
 		for _, a := range listsPackages {
 			if d.summary.Facts[a] != nil {
-				fmt.Fprintf(&b, "%s %x\n", a, d.output)
+				fmt.Fprintf(&b, "%s %s %x\n", a, d.pkg.PkgPath, d.output)
 			}
 		}
 	})
@@ -771,7 +830,7 @@ func (n *node) findRecord(kind string) *record {
 		return nil
 	}
 	outside := n.outside()
-	current := n.modulePackages()
+	current := n.trackedPackages()
 	var visible *visibleMethods
 	for i := range rs.List {
 		r := &rs.List[i]
@@ -818,15 +877,9 @@ func (n *node) rememberUses() {
 	if !n.recordsUsable() {
 		return
 	}
-	uses := n.findUses(n.identifiers)
-	if uses == nil && len(n.modulePackages()) > 0 && n.reachesModule() {
+	uses, ok := n.findUses(n.identifiers)
+	if !ok {
 		return
 	}
 	n.uses, n.usesOutside, n.usesKnown = uses, n.outside(), true
-}
-
-// reachesModule reports whether a direct import is in the main module, so that
-// having no uses means that they could not be determined.
-func (n *node) reachesModule() bool {
-	return slices.ContainsFunc(n.direct, (*node).inMainModule)
 }

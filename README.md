@@ -93,8 +93,8 @@ misses with an empty cache. Only a comparison with golangci-lint can.
 
 ## Known differences
 
-- Messages that name a position in *another* package can show an old line number
-  until that package's API or facts change.
+- Messages that name a position in *another* package can show an old line number,
+  or the old version of a module, until something that the package uses changes.
 - A finding of NilAway that points into another package has the right line, but
   can have column 1, and that varies from run to run. golangci-lint reports the
   column in the first run and column 1 in later ones.

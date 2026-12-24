@@ -27,7 +27,8 @@ something in its code leads there. A type leads to its fields, and to the types
 of those fields. The hash of a declaration covers its type, its value if it is a
 constant, and the facts about it.
 
-This detailed list covers only packages of the main module.
+This detailed list covers packages of the main module and of all other modules,
+but not the standard library.
 
 ### Private fields
 
@@ -73,9 +74,9 @@ whether it has exported methods, and how many methods an empty struct has.
 
 For these, any change to the output counts:
 
-- packages outside the main module, because linters look up their declarations by
-  name
-- packages of the main module that such an outside package imports
+- packages of the standard library
+- packages of other modules that a linter mentions, see below
+- packages that one of these imports
 - packages that declare a sum type, if `gochecksumtype` is enabled
 - packages with facts from `interfacecheck`, an analyzer of the kit plugin
 - packages with a `bodyclose:handled` or `exhaustruct:` comment, which these
@@ -85,6 +86,23 @@ For these, any change to the output counts:
 
 For a package that declares a sum type or has such a comment, even a change to a
 function body counts.
+
+### What linters look up by name
+
+A linter can look for a declaration that the package does not mention. For
+example, `testifylint` checks whether testify has an `Equalf` when it sees a call
+of `Equal`. The build therefore collects two lists from the string literals in the
+source of the linters:
+
+- **Import paths.** A package counts as a whole if a linter mentions its path, or a
+  path above it.
+- **Names** that are a string of their own, such as `"Database"`. In a direct import
+  from another module, a declaration with such a name counts. This is for linters
+  that recognize a package by something else than its path.
+
+A package that is imported only indirectly counts through the declarations that
+are used, or if an analyzer has facts about the package itself. So a dependency
+update that brings a new indirect package lints nothing again by itself.
 
 ## The assumption behind it
 
