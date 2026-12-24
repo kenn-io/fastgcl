@@ -3,6 +3,7 @@ package goanalysis
 import (
 	"fmt"
 	"go/types"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -32,6 +33,11 @@ func exactIdentity(t types.Type) string {
 type identityWriter struct {
 	strings.Builder
 	exact bool // see exactIdentity
+
+	// open holds the unnamed interfaces around the current type. A method of one
+	// can lead back to it: type I interface{ Next() interface{ I } }.
+	// The compiler rejects that, but go/types does not.
+	open []*types.Interface
 }
 
 // member writes the name of a field or method.
@@ -145,6 +151,12 @@ func (w *identityWriter) typ(t types.Type) {
 			w.WriteString("implicit;")
 		}
 		if w.exact && t.IsMethodSet() {
+			if i := slices.IndexFunc(w.open, func(o *types.Interface) bool { return types.Identical(o, t) }); i >= 0 {
+				fmt.Fprintf(w, "same as %d}", i)
+				return
+			}
+			w.open = append(w.open, t)
+			defer func() { w.open = w.open[:len(w.open)-1] }()
 			for m := range t.Methods() { // embedded ones included
 				w.member(m)
 				w.typ(m.Type())

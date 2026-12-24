@@ -402,6 +402,43 @@ var _ = []string{
 	assert.Equal(t, map[string]bool{"example.com/sql/v2": true, "example.com/some/path": true}, paths)
 }
 
+// The description of an interface has to end although a method leads back to it.
+// The compiler rejects such interfaces, but go/types accepts them.
+func TestRecursiveInterfacesOfMarkedPackages(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{
+		".golangci.yml": enable("kennlint") + "  settings:\n    custom:\n      kennlint: {type: module}\n",
+		"a/a.go": `package a
+
+// Base is the contract.
+//
+//kit:interfacecheck
+type Base interface{ Name() string }
+
+// Self leads back to itself.
+type Self interface {
+	Next() interface{ Self }
+}
+
+// Left and Right lead to each other.
+type Left interface {
+	Right() interface{ Right }
+}
+
+// Right is the other one.
+type Right interface {
+	Left(func(interface{ Left })) []interface{ Right }
+}
+`,
+		"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\n// T is.\ntype T struct{ B a.Base }\n",
+	}
+	m := newModule(t, files)
+	assert.ElementsMatch(t, []string{"example.com/m/a", "example.com/m/b"}, m.lint().analyzed)
+	assert.Empty(t, m.lint().analyzed, "the description is the same in every run")
+	m.write(edited(files, "a/a.go", "	Next() interface{ Self }\n", "	Next() interface{ Self }\n	Prev() interface{ Self }\n"))
+	assert.Contains(t, m.lint().analyzed, "example.com/m/b", "a new method still counts")
+}
+
 func TestRuleFilesCanAskForAnyMethod(t *testing.T) {
 	t.Parallel()
 	const api = "package a\n\n// T is.\ntype T struct{ N int }\n\n// Reset does nothing.\nfunc (T) Reset() {}\n"
