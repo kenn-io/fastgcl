@@ -29,6 +29,27 @@ constant, and the facts about it.
 
 This detailed list covers only packages of the main module.
 
+### Private fields
+
+A linter can see the private fields of an imported struct. It reports a large
+struct that is copied, or one with a lock. For that, the package needs a value of
+the type. Often it has only a pointer, such as the `*Client` that a constructor
+returns, and then a new private field changes nothing that a linter reports.
+
+So private fields count if the package
+
+- has a value of the type anywhere, also as a part of another value,
+- converts a pointer to it to an interface or another type. `Printf` prints what a
+  pointer leads to, so vet looks there too, or
+- asks for the offset of one of its fields with `unsafe.Offsetof`.
+
+They always count on systems with 32 bits, where linters look at the alignment of
+fields.
+
+A private field can hide a private method that the struct gets from an embedded
+one, and then the type no longer implements an interface. So the names of such
+methods always count.
+
 ### Methods
 
 Methods are treated apart, because most new methods do not matter to most

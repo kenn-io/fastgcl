@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +102,106 @@ func TestLintersThatLookBeyondTheImporter(t *testing.T) {
 			check(tt.before)
 			m.write(edited(tt.files, tt.file, tt.old, tt.new))
 			check(tt.after)
+		})
+	}
+}
+
+// A private field counts for an importer only if it has a value of the struct, or
+// converts a pointer to it.
+func TestPrivateFieldsOfImports(t *testing.T) {
+	const imports = "package b\n\nimport (\n\t\"bytes\"\n\t\"encoding/binary\"\n\t\"fmt\"\n\t\"unsafe\"\n\n\t\"example.com/m/a\"\n)\n\n" +
+		"var _, _, _ = bytes.NewReader, binary.Size, fmt.Print\n\nvar _ unsafe.Pointer\n\n"
+	const api = `package a
+
+import "sync"
+
+var _ sync.Mutex
+
+// T is a struct.
+type T struct {
+	base
+	n int32
+	N int32
+}
+
+type base struct{}
+
+func (base) tag() {}
+
+// Tagged has a method that only this package can name.
+type Tagged interface{ tag() }
+
+// U has the same fields.
+type U struct {
+	base
+	n, N int32
+}
+
+// New makes one.
+func New() *T { return &T{n: 1} }
+
+// Next goes on.
+func (t *T) Next() *T { t.n++; return t }
+
+// Plain has no private field.
+type Plain struct {
+	M int32
+}
+
+// Outer has a value of it.
+type Outer struct{ Inner T }
+
+// Embeds promotes its fields.
+type Embeds struct{ T }
+`
+	const lock, text, slice, long = "n int32\n\tmu sync.Mutex", "n int32\n\ts string", "n int32\n\tb []byte", "n int32\n\tl int"
+	tests := []struct {
+		name, use, field string   // field replaces n of T, or is empty to add one to Plain
+		finding          []string // in the importer, after adding the field
+	}{
+		{"pointer", "// F is.\nfunc F(t *a.T) int32 { return t.Next().N }\n", lock, nil},
+		{"pointer in a struct", "// S is.\ntype S struct{ T *a.T }\n\n// F is.\nfunc F() S { return S{T: a.New()} }\n", lock, nil},
+		{"value", "// F is.\nfunc F(t a.T) int32 { return t.N }\n", lock, []string{"copylocks", "lock by value"}},
+		{"value from a pointer", "// F is.\nfunc F(t *a.T) { u := *t; _ = u.N }\n", lock, []string{"copylocks", "copies lock value"}},
+		{"value behind another pointer", "// F is.\nfunc F(o *a.Outer) { u := o.Inner; _ = u.N }\n", lock, []string{"copylocks", "copies lock value"}},
+		{"value in a local type", "// S is.\ntype S struct{ T a.T }\n\n// F is.\nfunc F(s S) int32 { return s.T.N }\n", lock, []string{"copylocks", "lock by value"}},
+		{"printed pointer", "// F is.\nfunc F() { fmt.Printf(\"%d\\n\", a.New()) }\n", text, []string{"printf", "wrong type"}},
+		{"pointer in a variable of an interface type", "// F is.\nfunc F(t *a.T) {\n\tvar v any = t\n\t_ = binary.Write(&bytes.Buffer{}, binary.LittleEndian, v)\n}\n", long, []string{"SA1003"}},
+		{"converted pointer", "// F is.\nfunc F(t *a.T) *a.U { return (*a.U)(t) }\n", long, []string{"typecheck", "cannot convert"}},
+		{"pointer converted from a type parameter", "// F is.\nfunc F[P interface{ *a.T }](p P) *a.U { return (*a.U)(p) }\n", long, []string{"typecheck", "cannot convert"}},
+		{"assertion that depends on a promoted method", "// F is.\nfunc F(v a.Tagged) bool { _, ok := v.(*a.T); return ok }\n", "n int32\n\ttag int", []string{"typecheck", "impossible type assertion"}},
+		{"shortened literal", "// V is.\nvar V = []*a.Plain{{1}}\n", "", []string{"typecheck", "too few values"}},
+		{"conversion in a signature", "// F is.\nfunc F(_ [unsafe.Sizeof((*a.U)((*a.T)(nil)))]int) {}\n", long, []string{"typecheck", "cannot convert"}},
+		{"conversion in the signature of a literal", "// V is.\nvar V = func(_ [unsafe.Sizeof((*a.U)((*a.T)(nil)))]int) {}\n", long, []string{"typecheck", "cannot convert"}},
+		{"offset behind a pointer", "// F is.\nfunc F(t *a.T) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
+		{"offset of a promoted field", "// F is.\nfunc F(t *a.Embeds) int { return [1]int{}[unsafe.Offsetof(t.N)-4] }\n", long, []string{"typecheck", "out of bounds"}},
+		{"comparison", "// F is.\nfunc F(t, u *a.T) bool { return *t == *u }\n", slice, []string{"typecheck", "cannot be compared"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			files := map[string]string{
+				".golangci.yml": enable("govet, staticcheck") + "  settings: {govet: {disable: [composites]}}\n",
+				"a/a.go":        api,
+				"b/b.go":        imports + tt.use,
+			}
+			m := newModule(t, files)
+			require.Empty(t, m.lint().findings)
+			if tt.field != "" {
+				m.write(edited(files, "a/a.go", "\tn int32", "\t"+tt.field))
+			} else {
+				m.write(edited(files, "a/a.go", "M int32", "M int32\n\tm int32"))
+			}
+			r := m.lint()
+			if tt.finding != nil {
+				r.requireFinding(t, append(tt.finding, "b/b.go")...)
+			} else {
+				assert.Empty(t, r.findings)
+			}
+			if tt.finding == nil {
+				reused := !slices.Contains(r.analyzed, "example.com/m/b")
+				assert.Equal(t, strconv.IntSize == 64, reused, "private fields always count on systems with 32 bits")
+			}
 		})
 	}
 }
