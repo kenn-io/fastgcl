@@ -1,7 +1,7 @@
 package main
 
 // golangciVersion is the release the overlay is written for.
-const golangciVersion = "v2.15.0"
+const golangciVersion = "v2.16.0"
 
 const golangciModule = "github.com/golangci/golangci-lint/v2"
 
@@ -13,6 +13,8 @@ var removed = []string{
 	"pkg/goanalysis/runner_action_cache.go",
 	"pkg/goanalysis/runner_action_test.go",
 	"pkg/goanalysis/runner_checker.go",
+	"pkg/goanalysis/runner_facts.go",
+	"pkg/goanalysis/runner_facts_test.go",
 	"pkg/goanalysis/runner_loadingpackage.go",
 	"pkg/goanalysis/runners_cache.go",
 }

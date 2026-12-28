@@ -10,7 +10,7 @@ cd fastgcl
 go run . -config ../my-repo/.custom-gcl.yml -destination ../my-repo -name custom-gcl
 ```
 
-It supports golangci-lint v2.15.0 only and refuses any other `version:` in
+It supports golangci-lint v2.16.0 only and refuses any other `version:` in
 `.custom-gcl.yml`.
 
 ## What is different

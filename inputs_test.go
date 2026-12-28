@@ -33,6 +33,7 @@ func enable(linters string) string {
 func TestLintersThatLookBeyondTheImporter(t *testing.T) {
 	tests := []struct {
 		name, linter  string
+		settings      string
 		files         map[string]string
 		file          string
 		old, new      string
@@ -86,11 +87,31 @@ func TestLintersThatLookBeyondTheImporter(t *testing.T) {
 			},
 			file: "a/a.go", old: "\n// Old is.\nfunc Old() {}\n", new: "", after: "refers to unknown identifier: Old",
 		},
+		{
+			name: "constant without iota", linter: "exhaustive", settings: "only-iota-constants: true",
+			files: map[string]string{
+				"a/a.go": "package a\n\n// E is.\ntype E int\n\n// These are all.\nconst (\n\tX E = iota\n\tY E = iota\n)\n",
+				"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\n// F is.\nfunc F(e a.E) {\n\tswitch e {\n\tcase a.X:\n\t}\n}\n",
+			},
+			file: "a/a.go", old: "Y E = iota", new: "Y E = 1", before: "missing cases in expression switch: a.Y",
+		},
+		{
+			name: "type that implements an interface", linter: "exhaustive", settings: "check: [typeswitch]",
+			files: map[string]string{
+				"a/a.go": "package a\n\n// I is.\ntype I interface{ M() }\n\n// T is.\ntype T struct{}\n\n// M is.\nfunc (*T) M() {}\n",
+				"b/b.go": "package b\n\nimport \"example.com/m/a\"\n\n// F is.\nfunc F(i a.I) {\n\tswitch i.(type) {\n\tcase *a.T:\n\t}\n}\n",
+			},
+			file: "a/a.go", old: "// T is.", new: "// U is.\ntype U struct{}\n\n// M is.\nfunc (*U) M() {}\n\n// T is.", after: "missing cases in type switch: *a.U",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			m := newModule(t, map[string]string{".golangci.yml": enable(tt.linter)})
+			config := enable(tt.linter)
+			if tt.settings != "" {
+				config += "  settings:\n    " + tt.linter + ":\n      " + tt.settings + "\n"
+			}
+			m := newModule(t, map[string]string{".golangci.yml": config})
 			m.write(tt.files)
 			check := func(text string) {
 				t.Helper()
