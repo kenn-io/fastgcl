@@ -111,6 +111,26 @@ A package that is imported only indirectly counts through the declarations that
 are used, or if an analyzer has facts about the package itself. So a dependency
 update that brings a new indirect package lints nothing again by itself.
 
+## Between systems
+
+`platforms` applies the same rule to another question: has a package the same
+findings on Windows as on Linux? The process for the first system writes to a file
+what each package used, with the hashes. The others compare these with their own
+hashes. If the files of the package and all hashes are the same, they only type check
+the package.
+
+Two things are different from step 2:
+
+- What counts as a whole is compared only for packages of the main module and of
+  local replacements, and for packages that import one. The standard library differs
+  by system in what nearly every package imports, so comparing it would lint
+  everything on each system.
+- The decision does not depend on the cache. Otherwise a system would report a
+  finding only if an earlier run had linted the package there.
+
+If step 2 is off, or the first system could not analyze a package, the others lint
+every package that imports something with other files.
+
 ## The assumption behind it
 
 Step 2 is correct only if every analyzer looks at nothing beyond these uses. An

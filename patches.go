@@ -47,9 +47,11 @@ var edits = map[string][]edit{
 		},
 		{
 			// Only results of linted packages depend on go.mod, see goanalysis.engine.
+			// The system is part of the package keys instead of every digest, so
+			// that digests can be compared between systems.
 			"pkg/commands/run.go",
-			"	b.WriteString(goModSalt)\n\n	cache.SetSalt(b)\n",
-			"\n	cache.SetSalt(b)\n	cache.SetGoMod(goModSalt, goModSettings())\n",
+			"	b.Write(goEnvSalt)\n	b.WriteString(goModSalt)\n\n	cache.SetSalt(b)\n",
+			"\n	cache.SetSalt(b)\n	cache.SetSystem(goEnvSalt)\n	cache.SetGoMod(goModSalt, goModSettings())\n",
 		},
 		{
 			"pkg/commands/run.go",

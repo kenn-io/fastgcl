@@ -33,13 +33,6 @@ func isTestMain(pkg *packages.Package) bool {
 	return pkg.Name == "main" && strings.HasSuffix(pkg.PkgPath, ".test")
 }
 
-// isLocal reports whether pkg belongs to the main module or to one that a local
-// directory replaces. Its source can change without a new version.
-func isLocal(pkg *packages.Package) bool {
-	m := pkg.Module
-	return m != nil && (m.Main || m.Replace != nil && m.Replace.Version == "")
-}
-
 // filesByDir returns the Go files of each package directory, tests included. It
 // covers pkgs, wherever they come from, and all local packages that they import.
 func filesByDir(pkgs []*packages.Package) map[string]string {
@@ -49,7 +42,7 @@ func filesByDir(pkgs []*packages.Package) map[string]string {
 	}
 	names := map[string]map[string]bool{}
 	for pkg := range packages.Postorder(pkgs) {
-		if isTestMain(pkg) || !requested[pkg] && !isLocal(pkg) {
+		if isTestMain(pkg) || !requested[pkg] && !goanalysis.IsLocal(pkg) {
 			continue
 		}
 		for _, f := range pkg.GoFiles {
@@ -72,15 +65,25 @@ func filesByDir(pkgs []*packages.Package) map[string]string {
 	return files
 }
 
+// baseFiles names the files on the base system.
+type baseFiles struct {
+	dirs     map[string]string // see filesByDir
+	packages map[string]string // by package ID, which tells variants for tests apart
+}
+
+func fileNames(pkg *packages.Package) string {
+	return strings.Join(slices.Sorted(slices.Values(pkg.GoFiles)), "\n")
+}
+
 // startBaseFiles lists the files of the packages on the base system, or
 // returns nil when this run is not relative to one.
-func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (map[string]string, error) {
+func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (*baseFiles, error) {
 	base := os.Getenv(EnvBaseGOOS)
 	if base == "" || os.Getenv(EnvProcs) == "" {
 		return nil
 	}
 	type listed struct {
-		files map[string]string
+		files *baseFiles
 		err   error
 	}
 	ch := make(chan listed, 1)
@@ -95,9 +98,13 @@ func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (map[string]s
 		if err != nil {
 			err = fmt.Errorf("list packages for %s: %w", base, err)
 		}
-		ch <- listed{filesByDir(pkgs), err}
+		files := &baseFiles{filesByDir(pkgs), map[string]string{}}
+		for _, pkg := range pkgs {
+			files.packages[pkg.ID] = fileNames(pkg)
+		}
+		ch <- listed{files, err}
 	}()
-	return func() (map[string]string, error) {
+	return func() (*baseFiles, error) {
 		defer goanalysis.TrackSpan("wait for base files")()
 		r := <-ch
 		return r.files, r.err
@@ -106,15 +113,16 @@ func (l *PackageLoader) startBaseFiles(ctx context.Context) func() (map[string]s
 
 // splitPlatform returns the packages to lint and marks the others for type
 // checking only. A package is linted if its files differ from those on the base
-// system, or those of any local package that it imports, directly or through any
-// other package.
-func (l *PackageLoader) splitPlatform(pkgs []*packages.Package, base map[string]string) []*packages.Package {
+// system. If only others in its directory differ, or those of a local package that
+// it imports, directly or through any other package, the analysis compares what
+// the package uses.
+func (l *PackageLoader) splitPlatform(pkgs []*packages.Package, base *baseFiles) []*packages.Package {
 	files := filesByDir(pkgs)
 	differs := map[*packages.Package]bool{}
 	for pkg := range packages.Postorder(pkgs) { // imports first
 		for _, f := range pkg.GoFiles {
 			dir := filepath.Dir(f)
-			if files[dir] != base[dir] {
+			if files[dir] != base.dirs[dir] {
 				differs[pkg] = true
 			}
 		}
@@ -124,15 +132,20 @@ func (l *PackageLoader) splitPlatform(pkgs []*packages.Package, base map[string]
 			}
 		}
 	}
-	var lint, check []*packages.Package
+	var lint, compare, check []*packages.Package
 	for _, pkg := range pkgs {
-		if differs[pkg] {
-			lint = append(lint, pkg)
-		} else {
+		names, exists := base.packages[pkg.ID]
+		switch {
+		case !differs[pkg]:
 			check = append(check, pkg)
+		case !exists || names != fileNames(pkg):
+			lint = append(lint, pkg)
+		default:
+			compare = append(compare, pkg)
 		}
 	}
-	l.log.Infof("Linting %d packages that differ from %s, type checking %d", len(lint), os.Getenv(EnvBaseGOOS), len(check))
-	goanalysis.SetTypeCheckOnly(check)
-	return lint
+	l.log.Infof("Linting %d packages that differ from %s, comparing %d with different imports, type checking %d",
+		len(lint), os.Getenv(EnvBaseGOOS), len(compare), len(check))
+	goanalysis.SetPlatform(check, compare)
+	return slices.Concat(lint, compare)
 }

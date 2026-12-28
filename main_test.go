@@ -108,8 +108,19 @@ func (m *module) runWith(cache string, args ...string) report {
 		require.NoError(m.t, err)
 	}
 
-	data, err := os.ReadFile(out)
-	require.NoError(m.t, err)
+	r := readReport(m.t, out)
+	for _, match := range analyzed.FindAllStringSubmatch(stderr.String(), -1) {
+		r.analyzed = append(r.analyzed, match[1])
+	}
+	slices.SortFunc(r.analyzed, cmp.Compare)
+	return r
+}
+
+// readReport reads the findings of a JSON report.
+func readReport(t *testing.T, path string) report {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
 	var parsed struct {
 		Issues []struct {
 			FromLinter, Text string
@@ -119,16 +130,12 @@ func (m *module) runWith(cache string, args ...string) report {
 			}
 		}
 	}
-	require.NoError(m.t, json.Unmarshal(data, &parsed))
+	require.NoError(t, json.Unmarshal(data, &parsed))
 	var r report
 	for _, i := range parsed.Issues {
 		r.findings = append(r.findings, fmt.Sprintf("%s:%d:%d %s: %s", i.Pos.Filename, i.Pos.Line, i.Pos.Column, i.FromLinter, i.Text))
 	}
 	slices.Sort(r.findings)
-	for _, match := range analyzed.FindAllStringSubmatch(stderr.String(), -1) {
-		r.analyzed = append(r.analyzed, match[1])
-	}
-	slices.SortFunc(r.analyzed, cmp.Compare)
 	return r
 }
 

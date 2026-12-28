@@ -19,6 +19,8 @@ nobody notices it. Rank such findings high, and look for them first in
   the main module, the rule for private fields in `engine_reach.go`, or the method
   rule in `visibleMethods`. Name the linter and the code that looks there.
 - Results of one package variant, platform or configuration used for another.
+  `platforms` does this on purpose, if `differsFrom` in `engine_platform.go` finds no
+  difference. Report what it does not compare, apart from the standard library.
 - An error that is cached, swallowed, or reported on the first run only.
 
 Give a concrete case: the source before and after the edit, and the finding that

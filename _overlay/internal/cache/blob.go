@@ -35,8 +35,21 @@ func GoModDigest(requirements bool) string {
 	}
 }
 
+var system atomic.Pointer[[]byte]
+
+// SetSystem records a digest of the Go settings for the target system.
+func SetSystem(digest []byte) { system.Store(&digest) }
+
+// System returns what SetSystem recorded.
+func System() []byte {
+	if d := system.Load(); d != nil {
+		return *d
+	}
+	return nil
+}
+
 // NewDigest returns a hash of kind, salted with the binary version and
-// configuration. [cache.NewHash] uses its name only for debugging.
+// configuration, but not with the target system. [cache.NewHash] uses its name only for debugging.
 func NewDigest(kind string) (*cache.Hash, error) {
 	h, err := cache.NewHash(kind)
 	if err != nil {

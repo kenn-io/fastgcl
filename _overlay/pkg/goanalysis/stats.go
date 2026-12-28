@@ -69,6 +69,10 @@ type PackageStats struct {
 	Work  map[string]float64
 	Waits map[string]float64
 
+	// Differs says why the platforms command lints the package on this system
+	// too, although its own files are the same as on the base system.
+	Differs string
+
 	// Start is when the analysis began, Ready when importers could proceed.
 	Start, Ready, End float64
 }
@@ -79,6 +83,7 @@ type nodeStats struct {
 	own               cache.Digest
 	work, waits       map[string]time.Duration
 	start, ready, end time.Time
+	differs           string // see node.differsFrom
 }
 
 func sinceStart(t time.Time) float64 {
@@ -149,8 +154,8 @@ func (e *engine) recordStats() {
 	for _, n := range e.nodes {
 		p := PackageStats{
 			ID: n.pkg.ID, Role: "import", Action: n.stats.action,
-			Parts: map[string]string{},
-			Work:  seconds(n.stats.work), Waits: seconds(n.stats.waits),
+			Parts: map[string]string{}, Differs: n.stats.differs,
+			Work: seconds(n.stats.work), Waits: seconds(n.stats.waits),
 			Start: sinceStart(n.stats.start), Ready: sinceStart(n.stats.ready), End: sinceStart(n.stats.end),
 		}
 		switch {

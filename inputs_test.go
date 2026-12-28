@@ -669,6 +669,120 @@ func TestPlatformsLintImportersOfDifferentPackages(t *testing.T) {
 	}
 }
 
+// platformReports runs platforms and returns the findings of each system.
+func (m *module) platformReports() map[string][]string {
+	m.t.Helper()
+	path := filepath.Join(m.t.TempDir(), "report.json")
+	m.platforms("--output.json.path", path)
+	found := map[string][]string{}
+	for _, goos := range []string{"linux", "windows"} {
+		found[goos] = readReport(m.t, strings.TrimSuffix(path, ".json")+"."+goos+".json").findings
+	}
+	return found
+}
+
+// Package q imports p, which differs by system. On Windows, q is linted only if
+// something differs that it uses. Its call of os.Remove is a finding everywhere,
+// so it shows whether q was linted.
+func TestPlatformsCompareWhatAPackageUses(t *testing.T) {
+	const same = "package p\n\n// T is.\ntype T struct{ N int }\n\n// Do does it.\nfunc Do(T) {}\n\n// Logf logs.\nfunc Logf(format string, args ...any) { _, _ = format, args }\n"
+	files := map[string]string{
+		".golangci.yml":  enable("errcheck, govet, staticcheck"),
+		"p/p.go":         "// Package p varies.\npackage p\n\nimport \"fmt\"\n\nvar _ = fmt.Print\n",
+		"p/p_linux.go":   same,
+		"p/p_windows.go": same,
+		"q/q.go": `// Package q imports p.
+package q
+
+import (
+	"os"
+
+	"example.com/m/p"
+)
+
+// Use uses it.
+func Use() {
+	os.Remove("x")
+	p.Do(p.T{})
+	p.Logf("%d", "text")
+}
+`,
+		"r/r.go": "// Package r imports q only.\npackage r\n\nimport \"example.com/m/q\"\n\n// Use uses it.\nfunc Use() { q.Use() }\n",
+	}
+	tests := []struct {
+		name, old, new string // the edit of p_windows.go
+		linted         bool   // whether q is linted on Windows
+		finding        string // in q on Windows only
+	}{
+		{"same declarations", "package p", "package p // here", false, ""},
+		{"unused declaration", "// Do does it.", "// More is new.\nfunc More() error { return nil }\n\n// Do does it.", false, ""},
+		{"private declaration", "// Do does it.", "var private = 1\n\nfunc init() { _ = private }\n\n// Do does it.", false, ""},
+		{"used function", "func Do(T) {}", "func Do(T) error { return nil }", true, "Error return value of `p.Do` is not checked"},
+		{"field of a used type", "N int", "N, M int", true, ""},
+		{"fact about a function", "{ _, _ = format, args }", "{ fmt.Printf(format, args...) }", true, "wrong type"},
+		{"fact about the package", "package p", "// Package p varies.\n//\n// Deprecated: use another.\npackage p", true, "example.com/m/p is deprecated"},
+		{"fact about a deprecated function", "// Do does it.", "// Do does it.\n//\n// Deprecated: do not.", true, "SA1019"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := newModule(t, files)
+			edit := edited(files, "p/p_windows.go", tt.old, tt.new)
+			if strings.Contains(tt.new, "fmt.") {
+				edit["p/p_windows.go"] = strings.Replace(edit["p/p_windows.go"], "package p\n", "package p\n\nimport \"fmt\"\n", 1)
+			}
+			m.write(edit)
+			const everywhere = "Error return value of `os.Remove` is not checked"
+			inQ := func(findings []string, text string) bool {
+				return slices.ContainsFunc(findings, func(f string) bool { return strings.HasPrefix(f, "q/q.go") && strings.Contains(f, text) })
+			}
+			check := func(linted bool, finding string) {
+				t.Helper()
+				found := m.platformReports()
+				all := slices.Concat(found["linux"], found["windows"])
+				for _, goos := range []string{"linux", "windows"} {
+					alone := *m
+					alone.env = []string{"GOOS=" + goos}
+					assert.Subset(t, all, alone.runWith(t.TempDir()).findings, "platforms misses a finding of %s", goos)
+				}
+				assert.True(t, inQ(found["linux"], everywhere))
+				assert.Equal(t, linted, inQ(found["windows"], everywhere), "whether q is linted on Windows")
+				if finding != "" {
+					assert.True(t, inQ(found["windows"], finding), "%q is not in %v", finding, found["windows"])
+					assert.False(t, inQ(found["linux"], finding))
+				}
+			}
+			check(tt.linted, tt.finding)
+			check(tt.linted, tt.finding) // from the cache
+
+			// The systems agree now. What the cache holds must not matter, not even
+			// if it has the findings of q on Windows for just this state.
+			m.write(map[string]string{"p/p_windows.go": same})
+			check(false, "")
+			windows := *m
+			windows.env = []string{"GOOS=windows"}
+			require.True(t, inQ(windows.runWith(m.cache).findings, everywhere))
+			check(false, "")
+			m.write(edit)
+			check(tt.linted, tt.finding)
+		})
+	}
+}
+
+// Nothing is known about q on Linux, because p does not build there.
+func TestPlatformsWithoutAResultOfTheFirstSystem(t *testing.T) {
+	t.Parallel()
+	m := newModule(t, map[string]string{
+		".golangci.yml":  enable("errcheck"),
+		"p/p_linux.go":   "package p\n\n// Do does it.\nfunc Do() { undefined() }\n",
+		"p/p_windows.go": "package p\n\n// Do does it.\nfunc Do() error { return nil }\n",
+		"q/q.go":         "// Package q imports p.\npackage q\n\nimport \"example.com/m/p\"\n\n// Use uses it.\nfunc Use() { p.Do() }\n",
+	})
+	found := m.platformReports()
+	assert.Contains(t, strings.Join(found["linux"], "\n"), "undefined: undefined")
+	assert.Contains(t, strings.Join(found["windows"], "\n"), "q/q.go:7:18 errcheck")
+}
+
 // q sees p only through another module, which imports the main module.
 func TestPlatformsFollowImportsThroughOtherModules(t *testing.T) {
 	t.Parallel()
@@ -714,8 +828,8 @@ func TestPlatformsOnSomePackages(t *testing.T) {
 	files["q/q.go"] = "package q\n\nimport _ \"example.com/m/p\"\n"
 	m := newModule(t, files)
 	for args, want := range map[string]string{
-		"./b": "Linting 0 packages that differ from linux, type checking 1",
-		"./q": "Linting 1 packages that differ from linux, type checking 0",
+		"./b": "Linting 0 packages that differ from linux, comparing 0 with different imports, type checking 1",
+		"./q": "Linting 0 packages that differ from linux, comparing 1 with different imports, type checking 0",
 	} {
 		cmd := exec.CommandContext(t.Context(), binary, "platforms", "--goos", "linux,windows", "--", "-v", args)
 		cmd.Dir = m.dir

@@ -12,7 +12,7 @@ import (
 var fileCache atomic.Pointer[cache.Cache]
 
 // CleanFile remembers that a check of one file, which depends only on the
-// file's content, the configuration and go.mod, found nothing. An edit in a
+// file's content, the configuration, go.mod and the system, found nothing. An edit in a
 // large package then rechecks one file instead of all of them.
 type CleanFile struct {
 	key cache.Digest
@@ -29,7 +29,8 @@ func NewCleanFile(check, filename string, content []byte) CleanFile {
 	if err != nil {
 		return CleanFile{}
 	}
-	fmt.Fprintf(h, "%s\n%s\n%s\n", check, filepath.Base(filename), cache.GoModDigest(false))
+	// goimports looks for packages if an import is missing.
+	fmt.Fprintf(h, "%s\n%s\n%s\n%x\n", check, filepath.Base(filename), cache.GoModDigest(false), cache.System())
 	h.Write(content)
 	return CleanFile{key: h.Sum(), c: c}
 }

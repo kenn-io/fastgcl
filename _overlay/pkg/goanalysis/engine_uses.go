@@ -837,6 +837,11 @@ func (n *node) recordsUsable() bool {
 // something to observe. A new one must not count by itself: a dependency update
 // often adds some, and all packages above it would be linted again.
 func (n *node) outside() cache.Digest {
+	return n.covering("outside", func(*node) bool { return true })
+}
+
+// covering computes the digest of outside for the imports that counts selects.
+func (n *node) covering(kind string, counts func(d *node) bool) cache.Digest {
 	// A package that counts as a whole can import a tracked one. findUses does
 	// not look into its types, so what they consist of counts as a whole too.
 	behind := make(bitset, len(n.closure))
@@ -849,6 +854,9 @@ func (n *node) outside() cache.Digest {
 	var b bytes.Buffer
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
+		if !counts(d) {
+			return
+		}
 		if !d.tracked {
 			fmt.Fprintf(&b, "%s %x\n", d.pkg.ID, d.output)
 			return
@@ -870,7 +878,7 @@ func (n *node) outside() cache.Digest {
 			fmt.Fprintf(&b, "%s %s %x\n", interfaceCheck, d.pkg.PkgPath, d.summary.Contracts)
 		}
 	})
-	return digestOf("outside", b.Bytes())
+	return digestOf(kind, b.Bytes())
 }
 
 // recordKey identifies the package's own files and settings.
@@ -892,6 +900,7 @@ func (n *node) findRecord(kind string) *record {
 	if ok, err := n.e.cache.GetGob(n.recordKey(kind), &rs); !ok || err != nil {
 		return nil
 	}
+	n.identifiers = rs.Identifiers
 	outside := n.outside()
 	current := n.trackedPackages()
 	var visible *visibleMethods
