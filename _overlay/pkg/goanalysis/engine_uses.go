@@ -117,7 +117,14 @@ func namedByLinter(pkgPath string) bool {
 // the main module that the linted package does not reach. It is true for
 // analyzers that nobody has checked for this.
 func observesMore(a *analysis.Analyzer) bool {
-	return a.Run == nil || isUnchecked(a)
+	return a.Run == nil || isUnchecked(a) || checksTypeSwitches(a)
+}
+
+// checksTypeSwitches reports whether a is exhaustive with the option to check type
+// switches. It then looks for all types of all imports that implement an interface.
+func checksTypeSwitches(a *analysis.Analyzer) bool {
+	check := a.Flags.Lookup("check")
+	return a.Name == "exhaustive" && (check == nil || strings.Contains(check.Value.String(), "typeswitch"))
 }
 
 // interfaceCheck is an analyzer of the kit plugin. If it has facts about an
@@ -311,13 +318,15 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 		}
 	}
 	// The constants of a type are its enumeration.
+	enums := map[string]*bytes.Buffer{} // by constant
 	for _, name := range scope.Names() {
 		c, ok := scope.Lookup(name).(*types.Const)
 		if !ok {
 			continue
 		}
 		if named, ok := types.Unalias(c.Type()).(*types.Named); ok && named.Obj().Pkg() == pkg && selfs[named.Obj().Name()] != nil {
-			fmt.Fprintf(selfs[named.Obj().Name()], "\nconst %s = %s", name, c.Val().ExactString())
+			enums[name] = selfs[named.Obj().Name()]
+			fmt.Fprintf(enums[name], "\nconst %s = %s", name, c.Val().ExactString())
 		}
 	}
 
@@ -330,6 +339,14 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 	for _, a := range analyzers {
 		for _, f := range n.sent[a] {
 			to, path := whole, f.Path
+			// exhaustive has facts about constants that decide whether they belong
+			// to the enumeration.
+			if enum := enums[path]; enum != nil {
+				fmt.Fprintf(enum, "\nfact %s %q %T ", a.Name, path, f.Fact)
+				if err := hashFact(enum, f.Fact); err != nil {
+					return nil, err
+				}
+			}
 			if path != "" {
 				name, _, _ := strings.Cut(path, ".")
 				to = selfs[name]

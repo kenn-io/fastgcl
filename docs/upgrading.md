@@ -44,7 +44,7 @@ go list -deps -f '{{if not .Standard}}{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.
   xargs grep -lF 'Scope().Names()'
 ```
 
-For v2.15.0 this finds the engine, two helper libraries and
+For v2.16.0 this finds the engine, two helper libraries and
 `go-check-sumtype`, the code behind `gochecksumtype`. For each new match, find
 out whether a linter uses it on an import or only on the package it checks. The
 search does not find every way to look further, so also read what new linters do

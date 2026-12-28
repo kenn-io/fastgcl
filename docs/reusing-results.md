@@ -25,7 +25,8 @@ For each package, the engine tries these in order:
 A package uses a declaration if its code refers to it, or if the type of
 something in its code leads there. A type leads to its fields, and to the types
 of those fields. The hash of a declaration covers its type, its value if it is a
-constant, and the facts about it.
+constant, and the facts about it. The hash of a type also covers its constants and
+the facts about them, because `exhaustive` asks which constants a type has.
 
 This detailed list covers packages of the main module and of all other modules,
 but not the standard library.
@@ -119,6 +120,8 @@ analyzer that lists all declarations of an import breaks the assumption.
   [plugins.go](../_overlay/pkg/goanalysis/plugins.go) does not list, step 2 is
   off for the whole run. This is why NilAway belongs in a configuration of its
   own.
+- **`exhaustive` with the `typeswitch` check** looks for every type that implements
+  an interface, in all imports. This option turns step 2 off too.
 - **Your own rules for gocritic** (`ruleguard`) can ask for anything, so rule files
   turn step 2 off too.
 - **Linters that come with golangci-lint are trusted**, new ones included.
@@ -161,6 +164,8 @@ Each of these hid a finding or a type error, or could have. All have a test now.
   its importers did not notice later changes.
 - A file name with a line break read like the key of other files.
 - A module version was published again with other content.
+- A constant stopped using `iota`, or a new type implemented an interface, and
+  `exhaustive` was set to look at that.
 
 When you find another one, write the test first. It should fail because a cached
 run and an empty-cache run differ, or because a finding that golangci-lint
