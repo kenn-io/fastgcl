@@ -43,11 +43,18 @@ an example of what each edit lints again.
 custom-gcl platforms --goos linux,windows,darwin -- ./...
 ```
 
-The first system is linted completely. On the others, a package is linted if its
-files differ, or the files of a package that it imports, directly or not, from the
-main module or a module that a local directory replaces. All other packages, tests
-included, are type checked. The exit code is the highest of all systems. Arguments
-after `--` go to `run`.
+The first system is linted completely. On the others, a package is linted if
+
+- its own files differ, or
+- it uses something from another package that differs there: a type, a function, a
+  constant, or what a linter concluded about one.
+
+All other packages, tests included, are type checked. The exit code is the highest
+of all systems. Arguments after `--` go to `run`.
+
+One file for a system makes its whole package count as different. If a large package
+has such a file, move it to a small package that declares the same on each system.
+The large one is then linted once.
 
 Each system writes its own report files: `report.json` becomes
 `report.linux.json`, `report.windows.json` and so on.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"io"
 	"io/fs"
 	"maps"
 	"math/bits"
@@ -63,6 +64,7 @@ type engine struct {
 	factAnalyzers []*analysis.Analyzer // also run on every dependency
 
 	nodes   []*node  // sorted by package ID
+	local   bitset   // nodes for which IsLocal is true
 	byTypes sync.Map // *types.Package -> *node
 	byPkg   map[*packages.Package]*node
 
@@ -92,6 +94,8 @@ type node struct {
 	closure   bitset // transitive imports
 	initial   bool   // linted
 	checkOnly bool   // type checked with function bodies, not linted
+	compared  bool   // checkOnly if the findings are the same as on the base system
+	told      bool   // see tellObserved
 	needFacts bool   // a linted package may import it
 	tracked   bool   // see isTracked
 
@@ -103,7 +107,8 @@ type node struct {
 
 	sent     map[*analysis.Analyzer][]encodedFact // facts as importers will see them
 	digested chan struct{}                        // closed once the fields up to summary are final
-	own      cache.Digest                         // files and settings of the package
+	files    cache.Digest                         // files and settings of the package
+	own      cache.Digest                         // files, the system, and what it ignores
 	key      cache.Digest                         // own and the outputs of all imports
 	output   cache.Digest
 	summary  summary
@@ -151,6 +156,15 @@ func (b bitset) union(o bitset) {
 	for i := range o {
 		b[i] |= o[i]
 	}
+}
+
+func (b bitset) overlaps(o bitset) bool {
+	for i := range o {
+		if b[i]&o[i] != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (b bitset) each(f func(int)) {
@@ -232,18 +246,17 @@ func newEngine(log logutils.Log, pkgCache *cache.Cache, loadMode LoadMode, sw *t
 	return e
 }
 
-// checkOnly holds packages to type check without linting them.
-var checkOnly []*packages.Package
-
-// SetTypeCheckOnly makes the next analysis also type check pkgs, tests and
-// function bodies included, and report their errors.
-func SetTypeCheckOnly(pkgs []*packages.Package) { checkOnly = pkgs }
-
 func (e *engine) run(pkgs []*packages.Package) {
 	done := TrackSpan("build graph")
 	e.buildGraph(pkgs, checkOnly)
+	if e.records && observedIn() != nil {
+		for _, pkg := range compared {
+			e.byPkg[pkg].compared = true
+		}
+	}
 	done()
-	checkOnly = nil
+	checkOnly, compared = nil, nil
+	e.announce()
 
 	defer TrackSpan("analyze")()
 	var wg sync.WaitGroup
@@ -317,8 +330,12 @@ func (e *engine) buildGraph(pkgs, check []*packages.Package) {
 	e.moduleSums = readModuleSums(order)
 
 	e.nodes = slices.SortedFunc(slices.Values(order), func(a, b *node) int { return strings.Compare(a.pkg.ID, b.pkg.ID) })
+	e.local = make(bitset, (len(e.nodes)+63)/64)
 	for i, n := range e.nodes {
 		n.index = i
+		if IsLocal(n.pkg) {
+			e.local.add(i)
+		}
 	}
 	for _, n := range order {
 		n.closure = make(bitset, (len(e.nodes)+63)/64)
@@ -359,6 +376,7 @@ func (n *node) process() {
 			close(n.digested)
 		}
 	}
+	defer n.tellObserved() // importers do not wait for it
 	defer publish()
 	defer func() {
 		if p := recover(); p != nil {
@@ -381,6 +399,9 @@ func (n *node) process() {
 	}
 	if reused || n.err != nil {
 		return
+	}
+	if n.compared {
+		n.compareWithBase()
 	}
 
 	// Findings and outputs are cached apart: another lint configuration run
@@ -470,6 +491,7 @@ func (n *node) process() {
 			return
 		}
 		n.onCPU(func() { n.track("find uses", n.rememberUses) })
+		n.tellObserved()
 		if !n.incomplete {
 			n.saveRecord(n.summaryKind(), record{Summary: &n.summary})
 		}
@@ -522,40 +544,27 @@ func (n *node) computeKey() error {
 		return err
 	}
 	pkg := n.pkg
-	fmt.Fprintf(h, "id %s\nplatform %s\n", pkg.ID, platform())
+	fmt.Fprintf(h, "id %s\n", pkg.ID)
 	if m := pkg.Module; m != nil {
 		fmt.Fprintf(h, "module %s %s go%s\n", m.Path, m.Version, m.GoVersion)
 	}
-	for _, list := range []struct {
-		kind  string
-		files []string
-	}{{"compiled", pkg.CompiledGoFiles}, {"other", pkg.OtherFiles}, {"ignored", pkg.IgnoredFiles}} {
-		for _, f := range list.files {
-			// File names are quoted, because they can contain anything.
-			if id, sum, ok := n.e.immutableFile(pkg.Module, f); ok {
-				fmt.Fprintf(h, "%s %q %s\n", list.kind, id, sum)
-				continue
-			}
-			name := filepath.Base(f)
-			if m := pkg.Module; m != nil && m.Dir != "" {
-				if rel, err := filepath.Rel(m.Dir, f); err == nil && filepath.IsLocal(rel) {
-					name = filepath.ToSlash(rel)
-				}
-			}
-			sum, err := n.e.cache.FileDigest(f)
-			if errors.Is(err, fs.ErrNotExist) && list.kind != "compiled" {
-				// A dangling symbolic link. The go command lists it.
-				fmt.Fprintf(h, "%s %q missing\n", list.kind, name)
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("hash %s: %w", f, err)
-			}
-			fmt.Fprintf(h, "%s %q %x\n", list.kind, name, sum)
-		}
-	}
 	for _, path := range slices.Sorted(maps.Keys(pkg.Imports)) {
 		fmt.Fprintf(h, "import %s %s\n", path, pkg.Imports[path].ID)
+	}
+	if err := n.hashFiles(h, "compiled", pkg.CompiledGoFiles); err != nil {
+		return err
+	}
+	if err := n.hashFiles(h, "other", pkg.OtherFiles); err != nil {
+		return err
+	}
+	n.files = h.Sum()
+
+	if h, err = cache.NewDigest("package and system"); err != nil {
+		return err
+	}
+	fmt.Fprintf(h, "files %x\nplatform %s\n", n.files, platform())
+	if err := n.hashFiles(h, "ignored", pkg.IgnoredFiles); err != nil {
+		return err
 	}
 	n.own = h.Sum()
 	n.stats.own = n.own
@@ -569,6 +578,34 @@ func (n *node) computeKey() error {
 		fmt.Fprintf(h, "dep %s %x\n", d.pkg.ID, d.output)
 	})
 	n.key = h.Sum()
+	return nil
+}
+
+// hashFiles writes the names and the content of files to h.
+func (n *node) hashFiles(h io.Writer, kind string, files []string) error {
+	for _, f := range files {
+		// File names are quoted, because they can contain anything.
+		if id, sum, ok := n.e.immutableFile(n.pkg.Module, f); ok {
+			fmt.Fprintf(h, "%s %q %s\n", kind, id, sum)
+			continue
+		}
+		name := filepath.Base(f)
+		if m := n.pkg.Module; m != nil && m.Dir != "" {
+			if rel, err := filepath.Rel(m.Dir, f); err == nil && filepath.IsLocal(rel) {
+				name = filepath.ToSlash(rel)
+			}
+		}
+		sum, err := n.e.cache.FileDigest(f)
+		if errors.Is(err, fs.ErrNotExist) && kind != "compiled" {
+			// A dangling symbolic link. The go command lists it.
+			fmt.Fprintf(h, "%s %q missing\n", kind, name)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("hash %s: %w", f, err)
+		}
+		fmt.Fprintf(h, "%s %q %x\n", kind, name, sum)
+	}
 	return nil
 }
 
@@ -685,7 +722,7 @@ func (e *engine) extractDiagnostics(pkgs []*packages.Package) (diags []*Diagnost
 	for _, a := range e.analyzers {
 		for _, pkg := range pkgs {
 			act := byPkg[pkg].actions[a]
-			if act == nil {
+			if act == nil || !byPkg[pkg].initial {
 				continue
 			}
 			for _, d := range act.diagnostics {

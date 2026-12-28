@@ -249,7 +249,7 @@ func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[strin
 	}
 	parts["api"] = api.digest(names)
 	if n.directives {
-		parts["source"] = n.own
+		parts["source"] = n.files
 	}
 	for _, a := range n.factAnalyzers() {
 		h, err := cache.NewDigest("facts")
@@ -266,7 +266,7 @@ func (n *node) digest(enc *objectpath.Encoder, names map[string]bool) (map[strin
 			}
 		}
 		if a.Name == sumTypes && len(n.sent[a]) > 0 {
-			fmt.Fprintf(h, "source %x\n", n.own)
+			fmt.Fprintf(h, "source %x\n", n.files)
 		}
 		parts["facts "+a.Name] = h.Sum()
 	}

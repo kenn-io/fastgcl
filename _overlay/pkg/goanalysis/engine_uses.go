@@ -292,7 +292,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 			}
 			underlying := named.Underlying()
 			if s, ok := underlying.(*types.Struct); ok {
-				describePromoted(b, named, s)
+				n.describePromoted(b, named, s)
 				if visible, private := withoutPrivate(s, pkg); private {
 					all := typeIdentity(s)
 					if hasLocalType(s) {
@@ -456,7 +456,10 @@ func describeMethods(b *bytes.Buffer, t *types.Named) {
 // describePromoted writes the private methods that a struct gets from embedded
 // fields. A private field with the same name hides such a method, and then the
 // type no longer implements an interface that has it.
-func describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
+//
+// It leaves out methods from packages that count as a whole. The private methods of
+// os.File, for example, differ by system, and platforms does not compare them.
+func (n *node) describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
 	embeds := false
 	for f := range s.Fields() {
 		embeds = embeds || f.Embedded()
@@ -465,7 +468,10 @@ func describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
 		return
 	}
 	for m := range types.NewMethodSet(types.NewPointer(t)).Methods() {
-		if len(m.Index()) > 1 && !m.Obj().Exported() {
+		if len(m.Index()) == 1 || m.Obj().Exported() {
+			continue
+		}
+		if d := n.e.node(m.Obj().Pkg()); d != nil && d.tracked {
 			fmt.Fprintf(b, " promotes %s", m.Obj().Id())
 		}
 	}
@@ -837,6 +843,11 @@ func (n *node) recordsUsable() bool {
 // something to observe. A new one must not count by itself: a dependency update
 // often adds some, and all packages above it would be linted again.
 func (n *node) outside() cache.Digest {
+	return n.covering("outside", func(*node) bool { return true })
+}
+
+// covering computes the digest of outside for the imports that counts selects.
+func (n *node) covering(kind string, counts func(d *node) bool) cache.Digest {
 	// A package that counts as a whole can import a tracked one. findUses does
 	// not look into its types, so what they consist of counts as a whole too.
 	behind := make(bitset, len(n.closure))
@@ -849,6 +860,9 @@ func (n *node) outside() cache.Digest {
 	var b bytes.Buffer
 	n.closure.each(func(i int) {
 		d := n.e.nodes[i]
+		if !counts(d) {
+			return
+		}
 		if !d.tracked {
 			fmt.Fprintf(&b, "%s %x\n", d.pkg.ID, d.output)
 			return
@@ -870,7 +884,7 @@ func (n *node) outside() cache.Digest {
 			fmt.Fprintf(&b, "%s %s %x\n", interfaceCheck, d.pkg.PkgPath, d.summary.Contracts)
 		}
 	})
-	return digestOf("outside", b.Bytes())
+	return digestOf(kind, b.Bytes())
 }
 
 // recordKey identifies the package's own files and settings.
@@ -892,6 +906,7 @@ func (n *node) findRecord(kind string) *record {
 	if ok, err := n.e.cache.GetGob(n.recordKey(kind), &rs); !ok || err != nil {
 		return nil
 	}
+	n.identifiers = rs.Identifiers
 	outside := n.outside()
 	current := n.trackedPackages()
 	var visible *visibleMethods

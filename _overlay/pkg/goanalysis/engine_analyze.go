@@ -21,6 +21,7 @@ import (
 	"golang.org/x/tools/go/gcexportdata"
 	"golang.org/x/tools/go/packages"
 
+	"github.com/golangci/golangci-lint/v2/internal/cache"
 	"github.com/golangci/golangci-lint/v2/internal/errorutil"
 	"github.com/golangci/golangci-lint/v2/internal/x/tools/driverutil"
 	"github.com/golangci/golangci-lint/v2/pkg/goutil"
@@ -34,7 +35,7 @@ const tooNew = 151
 func stack() []byte { return debug.Stack() }
 
 func platform() string {
-	return fmt.Sprintf("%s/%s cgo=%t %s", build.Default.GOOS, build.Default.GOARCH, build.Default.CgoEnabled, runtime.Version())
+	return fmt.Sprintf("%s/%s cgo=%t %s %x", build.Default.GOOS, build.Default.GOARCH, build.Default.CgoEnabled, runtime.Version(), cache.System())
 }
 
 // action applies one analyzer to one package.
