@@ -292,7 +292,7 @@ func (n *node) describe(enc *objectpath.Encoder, withFacts bool) (*declarations,
 			}
 			underlying := named.Underlying()
 			if s, ok := underlying.(*types.Struct); ok {
-				describePromoted(b, named, s)
+				n.describePromoted(b, named, s)
 				if visible, private := withoutPrivate(s, pkg); private {
 					all := typeIdentity(s)
 					if hasLocalType(s) {
@@ -456,7 +456,10 @@ func describeMethods(b *bytes.Buffer, t *types.Named) {
 // describePromoted writes the private methods that a struct gets from embedded
 // fields. A private field with the same name hides such a method, and then the
 // type no longer implements an interface that has it.
-func describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
+//
+// It leaves out methods from packages that count as a whole. The private methods of
+// os.File, for example, differ by system, and platforms does not compare them.
+func (n *node) describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
 	embeds := false
 	for f := range s.Fields() {
 		embeds = embeds || f.Embedded()
@@ -465,7 +468,10 @@ func describePromoted(b *bytes.Buffer, t *types.Named, s *types.Struct) {
 		return
 	}
 	for m := range types.NewMethodSet(types.NewPointer(t)).Methods() {
-		if len(m.Index()) > 1 && !m.Obj().Exported() {
+		if len(m.Index()) == 1 || m.Obj().Exported() {
+			continue
+		}
+		if d := n.e.node(m.Obj().Pkg()); d != nil && d.tracked {
 			fmt.Fprintf(b, " promotes %s", m.Obj().Id())
 		}
 	}

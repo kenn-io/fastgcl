@@ -688,7 +688,7 @@ func TestPlatformsCompareWhatAPackageUses(t *testing.T) {
 	const same = "package p\n\n// T is.\ntype T struct{ N int }\n\n// Do does it.\nfunc Do(T) {}\n\n// Logf logs.\nfunc Logf(format string, args ...any) { _, _ = format, args }\n"
 	files := map[string]string{
 		".golangci.yml":  enable("errcheck, govet, staticcheck"),
-		"p/p.go":         "// Package p varies.\npackage p\n\nimport \"fmt\"\n\nvar _ = fmt.Print\n",
+		"p/p.go":         "// Package p varies.\npackage p\n\nimport \"os\"\n\n// H has private methods that differ by system.\ntype H struct{ *os.File }\n",
 		"p/p_linux.go":   same,
 		"p/p_windows.go": same,
 		"q/q.go": `// Package q imports p.
@@ -705,6 +705,7 @@ func Use() {
 	os.Remove("x")
 	p.Do(p.T{})
 	p.Logf("%d", "text")
+	_ = p.H{}
 }
 `,
 		"r/r.go": "// Package r imports q only.\npackage r\n\nimport \"example.com/m/q\"\n\n// Use uses it.\nfunc Use() { q.Use() }\n",
