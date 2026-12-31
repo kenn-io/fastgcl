@@ -1,5 +1,11 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "No CI runs the tests, so run go test . on every update branch before merging.",
+    "minTools in main.go is not tracked. It is the oldest golang.org/x/tools that works, so a newer release is no reason to raise it.",
+    "The revive version in main_test.go and the ruleguard version in inputs_test.go are not tracked. They are the versions that golangci-lint requires, so they change with it.",
+    "Other versions in the tests belong to modules that the tests make up."
+  ],
   "addLabels": ["dependencies"],
   "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
   "timezone": "America/New_York",
@@ -13,10 +19,64 @@
       "postUpdateOptions": ["gomodUpdateImportPaths", "gomodTidy"]
     },
     {
-      "description": ["Group kenn-io releases. The shared release-age preset lets them skip the wait and the weekly window."],
+      "description": ["The go line in go.mod sets the oldest Go that builds the linter. Without bump, Renovate leaves it alone until Go 2."],
+      "matchDatasources": ["golang-version"],
+      "groupName": "Go toolchain",
+      "groupSlug": "go-toolchain",
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": [
+        "Someone must finish the branch, because a new or changed linter can lose findings while every test passes. Follow docs/upgrading.md, and correct the sentence there that names the release and what the search finds.",
+        "Set the revive version in main_test.go and the ruleguard version and hashes in inputs_test.go to what the new release requires. If it requires a newer golang.org/x/tools than minTools in main.go, raise minTools too, because the build replaces golangci-lint's requirement with it."
+      ],
+      "matchPackageNames": ["github.com/golangci/golangci-lint/v2"],
+      "groupName": "golangci-lint",
+      "groupSlug": "golangci-lint",
+      "prBodyNotes": ["**Do not merge this as it is.** Follow `docs/upgrading.md` and the golangci-lint rule in `renovate.json` on this branch first. The tests cannot tell whether a new linter loses findings."]
+    },
+    {
+      "description": [
+        "The tests build with this NilAway. The Go proxy lists only the latest commit of a module without tags, and that is rarely 7 days old, so read the commits from GitHub.",
+        "Run go test -v . and look for \"go.uber.org/nilaway is slower than it could be\". It means that the edits in patches.go no longer fit, and the tests pass without them."
+      ],
+      "matchPackageNames": ["go.uber.org/nilaway"],
+      "overrideDatasource": "custom.nilaway",
+      "versioning": "semver",
+      "groupName": "NilAway",
+      "groupSlug": "nilaway"
+    },
+    {
+      "description": [
+        "Group kenn-io releases. The shared release-age preset lets them skip the wait and the weekly window.",
+        "The tests build with the linters in go.kenn.io/kit. The engine trusts them (auditedPlugins in plugins.go), so check that new ones look only at what a package uses."
+      ],
       "matchPackageNames": ["kenn-io/**", "github.com/kenn-io/**", "go.kenn.io/**", "@kenn-io/**"],
       "groupName": "kenn-io dependencies",
       "groupSlug": "kenn-io-dependencies"
     }
-  ]
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^patches\\.go$/", "/^README\\.md$/"],
+      "matchStrings": ["(?:const golangciVersion = \"|It supports golangci-lint )(?<currentValue>v\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "github.com/golangci/golangci-lint/v2",
+      "datasourceTemplate": "go"
+    },
+    {
+      "description": ["The plugins that the tests build into the linter."],
+      "customType": "regex",
+      "managerFilePatterns": ["/^main_test\\.go$/"],
+      "matchStrings": ["Module:\\s+\"(?<depName>[^\"]+)\",\\s+Import:\\s+\"[^\"]+\",\\s+Version:\\s+\"(?<currentValue>v[^\"]+)\""],
+      "datasourceTemplate": "go"
+    }
+  ],
+  "customDatasources": {
+    "nilaway": {
+      "description": ["The newest 100 commits of NilAway, as the versions Go gives them."],
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/uber-go/nilaway/commits?per_page=100",
+      "transformTemplates": ["{\"sourceUrl\": \"https://github.com/uber-go/nilaway\", \"releases\": [$.{\"version\": \"v0.0.0-\" & $replace(commit.committer.date, /[^0-9]/, \"\") & \"-\" & $substring(sha, 0, 12), \"releaseTimestamp\": commit.committer.date}]}"]
+    }
+  }
 }
